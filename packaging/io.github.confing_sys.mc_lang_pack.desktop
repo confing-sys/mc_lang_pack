@@ -7,6 +7,6 @@ Comment[ru]=Извлечение строк модов Minecraft, перевод
 Exec=mc-lang-pack
 Icon=io.github.confing_sys.mc_lang_pack
 Terminal=false
-Categories=Utility;Game;
+Categories=Utility;
 Keywords=minecraft;mods;translate;mistral;resourcepack;
 StartupNotify=true
