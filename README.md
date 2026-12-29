@@ -11,7 +11,48 @@
 
 Python 3.10+. Графическое окно и перевод требуют зависимостей из `requirements.txt` (`PySide6-Essentials`, `mistralai`, `keyring`, `cryptography`). Команды `extract`, `build`, `watch` работают и на стандартной библиотеке.
 
-## Установка
+## Готовые сборки (GitHub Releases)
+
+В разделе [Releases](https://github.com/confing-sys/mc_lang_pack/releases) для версии **1.0.0** опубликованы:
+
+| Файл | Платформа | Что это |
+|---|---|---|
+| `mc_lang_pack-1.0.0-windows-x64-setup.exe` | Windows 10/11 x64 | Установщик: ярлыки в меню «Пуск» и на рабочем столе, удаление через «Приложения» |
+| `mc_lang_pack-1.0.0-windows-x64-portable.zip` | Windows 10/11 x64 | Портативная версия: распаковать и запустить `mc-lang-pack.exe` |
+| `mc_lang_pack-1.0.0-linux-x86_64.AppImage` | Linux x86_64 | Один исполняемый файл, ничего не устанавливает |
+| `mc_lang_pack-1.0.0-linux-x64-portable.tar.gz` | Linux x86_64 | Портативная папка: распаковать и запустить `./mc-lang-pack` |
+
+Все сборки самодостаточны: Python и зависимости уже внутри, отдельно ставить их не нужно. В релизе также лежит `SHA256SUMS`.
+
+### Linux
+
+```bash
+# AppImage
+chmod +x mc_lang_pack-1.0.0-linux-x86_64.AppImage
+./mc_lang_pack-1.0.0-linux-x86_64.AppImage
+
+# если в системе нет FUSE — распаковать во временную папку и запустить:
+./mc_lang_pack-1.0.0-linux-x86_64.AppImage --appimage-extract-and-run
+
+# портативная версия
+tar -xzf mc_lang_pack-1.0.0-linux-x64-portable.tar.gz
+./mc_lang_pack-1.0.0-linux-x64/mc-lang-pack
+```
+
+Для AppImage нужны системные библиотеки OpenGL/Mesa или драйвер Vulkan и X11/Wayland (стандартно для любого Qt-приложения). Для интеграции AppImage в меню можно использовать AppImageLauncher или `appimaged`.
+
+### Windows
+
+- **Установщик**: запустить `mc_lang_pack-1.0.0-windows-x64-setup.exe`, следовать шагам мастера. По умолчанию установка идёт в папку пользователя (`%LOCALAPPDATA%\Programs\mc_lang_pack`) и не требует прав администратора.
+- **Портативная версия**: распаковать zip в любую папку и запустить `mc-lang-pack.exe`. Настройки хранятся в `%APPDATA%\mc_lang_pack\`.
+
+Приложение в Windows-сборке собрано без консольного окна. При первом запуске Windows SmartScreen может показать предупреждение, потому что установщик не подписан сертификатом — выбери «Подробнее» → «Выполнить в любом случае».
+
+### Проверка сборок
+
+Windows-сборка собирается в GitHub Actions на `windows-latest` (`.github/workflows/build-windows.yml`): прогоняются `unittest`, затем замороженный `mc-lang-pack.exe` и установленная версия проверяются скриптом `packaging/test_frozen.py` (извлечение строк, сборка zip-ресурспака, запуск GUI с автозакрытием). Linux-сборки проверяются тем же скриптом локально перед публикацией релиза.
+
+## Установка из исходников
 
 ```bash
 cd mc_lang_pack
@@ -89,6 +130,9 @@ python mc_lang_pack.py gui --renderer opengl        # принудительно
 ```bash
 # Графическое окно (основной режим)
 python mc_lang_pack.py
+
+# Версия приложения
+python mc_lang_pack.py --version
 
 # 1. Извлечь строки из модов
 python mc_lang_pack.py extract --mods "/путь/к/.minecraft/mods"
@@ -300,6 +344,14 @@ Smoke-тесты окна запускаются только при налич�
 ```bash
 MC_LANG_PACK_DEBUG=1 MC_LANG_PACK_SMOKE_EXIT_MS=2000 python mc_lang_pack.py gui --renderer vulkan
 ```
+
+Проверка замороженной сборки (CLI `extract`/`build` + запуск GUI):
+
+```bash
+python3 packaging/test_frozen.py dist/mc-lang-pack/mc-lang-pack
+```
+
+Набор тестов также запускается в GitHub Actions на Windows (`windows-latest`) при сборке релиза.
 
 ## Ограничения
 
