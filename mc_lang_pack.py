@@ -2342,13 +2342,28 @@ def cmd_gui(args: argparse.Namespace) -> int:
     return mc_lang_pack_gui.run_gui(renderer=args.renderer)
 
 
+def _configure_stdio() -> None:
+    """Make stdout/stderr safe on Windows consoles, pipes and windowed builds.
+
+    Frozen windowed builds have no streams at all; redirected pipes on Windows
+    may default to a legacy ANSI codepage that cannot encode Russian text.
+    """
+    for name in ("stdout", "stderr"):
+        stream = getattr(sys, name)
+        if stream is None:
+            setattr(sys, name, open(os.devnull, "w", encoding="utf-8"))
+            continue
+        try:
+            if not stream.isatty():
+                stream.reconfigure(encoding="utf-8", errors="replace")
+            else:
+                stream.reconfigure(errors="replace")
+        except Exception:
+            pass
+
+
 def main(argv: list[str] | None = None) -> int:
-    # Frozen windowed builds on Windows have no console streams; keep prints
-    # and error reporting harmless instead of failing with AttributeError.
-    if sys.stdout is None:
-        sys.stdout = open(os.devnull, "w", encoding="utf-8")
-    if sys.stderr is None:
-        sys.stderr = open(os.devnull, "w", encoding="utf-8")
+    _configure_stdio()
     # The primary mode of the app is the graphical window: no arguments -> GUI.
     if argv is None and len(sys.argv) == 1:
         argv = ["gui"]
