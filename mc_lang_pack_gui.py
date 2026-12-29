@@ -27,7 +27,12 @@ from PySide6.QtQuickControls2 import QQuickStyle
 
 import mc_lang_pack as mlp
 
-HERE = Path(__file__).resolve().parent
+# In a PyInstaller bundle resources live under sys._MEIPASS (the _internal
+# folder in onedir builds); in a source checkout they sit next to this file.
+if getattr(sys, "frozen", False) and hasattr(sys, "_MEIPASS"):
+    HERE = Path(sys._MEIPASS)
+else:
+    HERE = Path(__file__).resolve().parent
 QML_DIR = HERE / "qml"
 ICON_PATH = HERE / "assets" / "icon.svg"
 SETTINGS_FILENAME = "gui_settings.json"
@@ -410,6 +415,10 @@ class Backend(QObject):
     @Property(str, notify=busyChanged)
     def busyKind(self) -> str:
         return self._busy_kind
+
+    @Property(str, constant=True)
+    def appVersion(self) -> str:
+        return mlp.APP_VERSION
 
     @Property(str, constant=True)
     def rendererLabel(self) -> str:
@@ -1165,6 +1174,16 @@ def run_gui(renderer: str | None = None) -> int:
     app.setApplicationName("mc_lang_pack")
     app.setOrganizationName("mc_lang_pack")
     app.setApplicationDisplayName("mc_lang_pack")
+    app.setApplicationVersion(mlp.APP_VERSION)
+    if sys.platform.startswith("win"):
+        try:
+            import ctypes
+
+            ctypes.windll.shell32.SetCurrentProcessExplicitAppUserModelID(
+                "io.github.confing_sys.mc_lang_pack"
+            )
+        except Exception:
+            pass
     if ICON_PATH.is_file():
         app.setWindowIcon(QIcon(str(ICON_PATH)))
     apply_dark_palette(app)

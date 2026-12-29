@@ -27,6 +27,8 @@ from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any, Callable, Iterable
 
+APP_VERSION = "1.0.0"
+
 DEFAULT_SOURCE = "en_us"
 DEFAULT_TARGET_LANG = "ru_ru"
 DEFAULT_TRANSLATIONS = "mod_translations.json"
@@ -1907,6 +1909,11 @@ def make_parser() -> argparse.ArgumentParser:
             "и собирает ресурспак с переводом."
         ),
     )
+    parser.add_argument(
+        "--version",
+        action="version",
+        version=f"%(prog)s {APP_VERSION}",
+    )
     subparsers = parser.add_subparsers(dest="command", required=True)
 
     extract = subparsers.add_parser(
@@ -2336,6 +2343,12 @@ def cmd_gui(args: argparse.Namespace) -> int:
 
 
 def main(argv: list[str] | None = None) -> int:
+    # Frozen windowed builds on Windows have no console streams; keep prints
+    # and error reporting harmless instead of failing with AttributeError.
+    if sys.stdout is None:
+        sys.stdout = open(os.devnull, "w", encoding="utf-8")
+    if sys.stderr is None:
+        sys.stderr = open(os.devnull, "w", encoding="utf-8")
     # The primary mode of the app is the graphical window: no arguments -> GUI.
     if argv is None and len(sys.argv) == 1:
         argv = ["gui"]

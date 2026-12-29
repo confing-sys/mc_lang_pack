@@ -2,6 +2,10 @@
 __pycache__/
 *.py[cod]
 build/
+dist/
+dist-*/
+build-*/
+*.spec
 *.vault
 .env
 .env.*

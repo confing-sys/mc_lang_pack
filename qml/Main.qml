@@ -735,7 +735,7 @@ ApplicationWindow {
                 Text {
                     Layout.fillWidth: true
                     horizontalAlignment: Text.AlignHCenter
-                    text: "v1.0 · Python + PySide6"
+                    text: "v" + backend.appVersion + " · Python + PySide6"
                     color: Theme.dim
                     font.pixelSize: 10
                 }
