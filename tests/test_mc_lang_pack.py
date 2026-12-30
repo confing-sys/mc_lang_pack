@@ -587,12 +587,14 @@ class GuiBackendTests(unittest.TestCase):
             "renderer": "auto",
         }
         settings.update(overrides)
-        return gui.Backend(
+        backend = gui.Backend(
             renderer_label="OpenGL",
             renderer_choice="auto",
             actual_renderer="opengl",
             settings=settings,
         )
+        self.addCleanup(backend.shutdown)
+        return backend
 
     def wait_for(self, predicate, timeout: float = 8.0) -> bool:
         from PySide6.QtCore import QCoreApplication

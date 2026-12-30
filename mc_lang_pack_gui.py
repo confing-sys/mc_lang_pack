@@ -18,6 +18,7 @@ import queue
 import sys
 import threading
 import time
+import weakref
 from pathlib import Path
 from typing import Any
 
@@ -510,7 +511,17 @@ class Backend(QObject):
         self._stats_cache: dict[str, Any] = {}
         self._timer = QTimer(self)
         self._timer.setInterval(40)
-        self._timer.timeout.connect(self._poll_events)
+        # Connect through a weak reference so the timer does not keep the
+        # QObject in a Python reference cycle. Otherwise cyclic GC may destroy
+        # an old Backend from a worker thread (observed as a Windows crash).
+        backend_ref = weakref.ref(self)
+
+        def _poll_backend() -> None:
+            instance = backend_ref()
+            if instance is not None:
+                instance._poll_events()
+
+        self._timer.timeout.connect(_poll_backend)
         self._timer.start()
 
     # ------------------------------------------------------------------
@@ -1028,6 +1039,7 @@ class Backend(QObject):
         self._stop_watch_thread()
         try:
             self._timer.stop()
+            self._timer.timeout.disconnect()
         except Exception:
             pass
 
