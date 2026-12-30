@@ -608,6 +608,33 @@ class GuiBackendTests(unittest.TestCase):
         QCoreApplication.processEvents()
         return bool(predicate())
 
+    def test_wayland_disables_webengine_gpu_compositing(self) -> None:
+        from unittest.mock import patch
+
+        base = {"WAYLAND_DISPLAY": "wayland-1", "XDG_SESSION_TYPE": "wayland"}
+        with patch.dict(os.environ, base, clear=True):
+            gui.configure_webengine_chromium_flags()
+            self.assertIn("--disable-gpu", os.environ["QTWEBENGINE_CHROMIUM_FLAGS"])
+        with patch.dict(
+            os.environ,
+            {**base, "QTWEBENGINE_CHROMIUM_FLAGS": "--enable-logging"},
+            clear=True,
+        ):
+            gui.configure_webengine_chromium_flags()
+            flags = os.environ["QTWEBENGINE_CHROMIUM_FLAGS"]
+            self.assertIn("--enable-logging", flags)
+            self.assertIn("--disable-gpu", flags)
+        with patch.dict(
+            os.environ,
+            {**base, "QTWEBENGINE_CHROMIUM_FLAGS": "--use-gl=angle"},
+            clear=True,
+        ):
+            gui.configure_webengine_chromium_flags()
+            self.assertEqual(os.environ["QTWEBENGINE_CHROMIUM_FLAGS"], "--use-gl=angle")
+        with patch.dict(os.environ, {"XDG_SESSION_TYPE": "x11"}, clear=True):
+            gui.configure_webengine_chromium_flags()
+            self.assertNotIn("QTWEBENGINE_CHROMIUM_FLAGS", os.environ)
+
     def test_settings_sanitize_and_renderer_resolution(self) -> None:
         defaults = gui.default_settings()
         self.assertEqual(defaults["renderer"], "auto")

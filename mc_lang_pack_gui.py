@@ -1074,6 +1074,30 @@ def apply_dark_palette(app: QGuiApplication) -> None:
     app.setPalette(palette)
 
 
+def configure_webengine_chromium_flags() -> None:
+    """Keep the embedded Monaco page renderable under Wayland compositors.
+
+    Qt Quick renders with OpenGL while Chromium's GPU process may fall back to
+    Vulkan on Wayland (for example with ShojiWM), which leaves the
+    WebEngineView black even though Monaco loaded. Text editing does not need
+    GPU compositing, so use Chromium's software path unless the user already
+    passed explicit flags.
+    """
+    if not sys.platform.startswith("linux"):
+        return
+    on_wayland = bool(os.environ.get("WAYLAND_DISPLAY")) or (
+        os.environ.get("XDG_SESSION_TYPE", "").lower() == "wayland"
+    )
+    if not on_wayland:
+        return
+    current = os.environ.get("QTWEBENGINE_CHROMIUM_FLAGS", "")
+    tokens = current.split()
+    if "--disable-gpu" not in tokens and "--use-gl" not in current:
+        os.environ["QTWEBENGINE_CHROMIUM_FLAGS"] = (
+            f"{current} --disable-gpu".strip()
+        )
+
+
 def run_gui(renderer: str | None = None) -> int:
     settings = load_settings()
     renderer_choice, actual_renderer = resolve_renderer(renderer, settings)
@@ -1090,6 +1114,8 @@ def run_gui(renderer: str | None = None) -> int:
     # offscreen CI smoke test working as root.
     if sys.platform.startswith("linux"):
         os.environ.setdefault("QTWEBENGINE_DISABLE_SANDBOX", "1")
+
+    configure_webengine_chromium_flags()
 
     # Qt WebEngine must be initialized before the QGuiApplication is created.
     QtWebEngineQuick.initialize()
