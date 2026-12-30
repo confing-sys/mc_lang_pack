@@ -1074,7 +1074,7 @@ def apply_dark_palette(app: QGuiApplication) -> None:
     app.setPalette(palette)
 
 
-def configure_webengine_chromium_flags() -> None:
+def configure_webengine_chromium_flags(platform_name: str | None = None) -> None:
     """Keep the embedded Monaco page renderable under Wayland compositors.
 
     Qt Quick renders with OpenGL while Chromium's GPU process may fall back to
@@ -1083,7 +1083,7 @@ def configure_webengine_chromium_flags() -> None:
     GPU compositing, so use Chromium's software path unless the user already
     passed explicit flags.
     """
-    if not sys.platform.startswith("linux"):
+    if not (platform_name or sys.platform).startswith("linux"):
         return
     on_wayland = bool(os.environ.get("WAYLAND_DISPLAY")) or (
         os.environ.get("XDG_SESSION_TYPE", "").lower() == "wayland"
