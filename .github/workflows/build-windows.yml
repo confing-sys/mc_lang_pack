@@ -35,10 +35,7 @@ jobs:
           --icon assets\icon.ico
           --add-data "qml;qml"
           --add-data "assets;assets"
-          --collect-submodules keyring
-          --collect-submodules win32ctypes
-          --collect-submodules mistralai
-          --collect-submodules cryptography
+          --add-data "monaco;monaco"
           mc_lang_pack.py
 
       - name: Test frozen bundle
@@ -52,14 +49,14 @@ jobs:
         run: |
           & "C:\Program Files (x86)\Inno Setup 6\ISCC.exe" packaging\windows\installer.iss
           if ($LASTEXITCODE -ne 0) { throw "ISCC failed: $LASTEXITCODE" }
-          if (-not (Test-Path "dist\mc_lang_pack-1.0.0-windows-x64-setup.exe")) {
+          if (-not (Test-Path "dist\mc_lang_pack-2.0.0-windows-x64-setup.exe")) {
             throw "Installer was not created"
           }
 
       - name: Test installer and installed app
         shell: pwsh
         run: |
-          $setup = "dist\mc_lang_pack-1.0.0-windows-x64-setup.exe"
+          $setup = "dist\mc_lang_pack-2.0.0-windows-x64-setup.exe"
           $p = Start-Process -FilePath $setup -ArgumentList "/VERYSILENT","/SUPPRESSMSGBOXES","/NORESTART","/DIR=C:\mc_lang_pack_installed" -Wait -PassThru
           if ($p.ExitCode -ne 0) { throw "Installer failed: $($p.ExitCode)" }
           if (-not (Test-Path "C:\mc_lang_pack_installed\mc-lang-pack.exe")) {
@@ -70,21 +67,21 @@ jobs:
       - name: Build and test portable zip
         shell: pwsh
         run: |
-          $stage = "dist\mc_lang_pack-1.0.0-windows-x64-portable"
+          $stage = "dist\mc_lang_pack-2.0.0-windows-x64-portable"
           if (Test-Path $stage) { Remove-Item -Recurse -Force $stage }
           New-Item -ItemType Directory -Force -Path $stage | Out-Null
           Copy-Item -Recurse dist\mc-lang-pack\* $stage
           Copy-Item README.md $stage
-          Compress-Archive -Path $stage -DestinationPath dist\mc_lang_pack-1.0.0-windows-x64-portable.zip -Force
+          Compress-Archive -Path $stage -DestinationPath dist\mc_lang_pack-2.0.0-windows-x64-portable.zip -Force
           if (Test-Path dist\portable_check) { Remove-Item -Recurse -Force dist\portable_check }
-          Expand-Archive -Path dist\mc_lang_pack-1.0.0-windows-x64-portable.zip -DestinationPath dist\portable_check -Force
-          python packaging\test_frozen.py "dist\portable_check\mc_lang_pack-1.0.0-windows-x64-portable\mc-lang-pack.exe"
+          Expand-Archive -Path dist\mc_lang_pack-2.0.0-windows-x64-portable.zip -DestinationPath dist\portable_check -Force
+          python packaging\test_frozen.py "dist\portable_check\mc_lang_pack-2.0.0-windows-x64-portable\mc-lang-pack.exe"
 
       - name: Upload Windows artifacts
         uses: actions/upload-artifact@v4
         with:
           name: windows-release
           path: |
-            dist/mc_lang_pack-1.0.0-windows-x64-setup.exe
-            dist/mc_lang_pack-1.0.0-windows-x64-portable.zip
+            dist/mc_lang_pack-2.0.0-windows-x64-setup.exe
+            dist/mc_lang_pack-2.0.0-windows-x64-portable.zip
           if-no-files-found: error

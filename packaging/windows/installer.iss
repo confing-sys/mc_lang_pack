@@ -1,5 +1,5 @@
 #define MyAppName "mc_lang_pack"
-#define MyAppVersion "1.0.0"
+#define MyAppVersion "2.0.0"
 #define MyAppPublisher "confing-sys"
 #define MyAppURL "https://github.com/confing-sys/mc_lang_pack"
 #define MyAppExeName "mc-lang-pack.exe"
@@ -29,9 +29,9 @@ Compression=lzma2/max
 SolidCompression=yes
 WizardStyle=modern
 DisableWelcomePage=no
-VersionInfoVersion=1.0.0.0
+VersionInfoVersion=2.0.0.0
 VersionInfoProductName={#MyAppName}
-VersionInfoDescription=Minecraft mod translator with Mistral AI
+VersionInfoDescription=Minecraft mod translation editor with Monaco (VS Code engine)
 
 [Languages]
 Name: "russian"; MessagesFile: "compiler:Languages\Russian.isl"

@@ -1,29 +1,41 @@
 #!/usr/bin/env python3
 """Qt Quick (Vulkan / OpenGL) desktop GUI for mc_lang_pack.
 
-The GUI is a thin, thread-safe layer over mc_lang_pack.py: extraction,
-Mistral AI translation, secure key storage, resource-pack build and watch.
+The GUI is a thin, thread-safe layer over mc_lang_pack.py: extraction, a
+Monaco Editor (the editor behind VS Code) embedded through Qt WebEngine,
+resource-pack build and watch.
 """
 
 from __future__ import annotations
 
 import ctypes
+import functools
 import hashlib
+import http.server
 import json
 import os
 import queue
-import stat
 import sys
 import threading
 import time
 from pathlib import Path
 from typing import Any
 
-from PySide6.QtCore import QCoreApplication, QEvent, QObject, Property, QTimer, QUrl, Signal, Slot
+from PySide6.QtCore import (
+    QCoreApplication,
+    QEvent,
+    QObject,
+    Property,
+    QTimer,
+    QUrl,
+    Signal,
+    Slot,
+)
 from PySide6.QtGui import QColor, QDesktopServices, QGuiApplication, QIcon, QPalette
 from PySide6.QtQml import QQmlApplicationEngine
 from PySide6.QtQuick import QQuickWindow, QSGRendererInterface
 from PySide6.QtQuickControls2 import QQuickStyle
+from PySide6.QtWebEngineQuick import QtWebEngineQuick
 
 import mc_lang_pack as mlp
 
@@ -34,10 +46,11 @@ if getattr(sys, "frozen", False) and hasattr(sys, "_MEIPASS"):
 else:
     HERE = Path(__file__).resolve().parent
 QML_DIR = HERE / "qml"
+MONACO_DIR = HERE / "monaco"
 ICON_PATH = HERE / "assets" / "icon.svg"
 SETTINGS_FILENAME = "gui_settings.json"
 RENDERER_ENV = "MC_LANG_PACK_RENDERER"
-APP_TITLE = "mc_lang_pack — перевод модов Minecraft через Mistral AI"
+APP_TITLE = "mc_lang_pack — редактор переводов модов Minecraft"
 
 KNOWN_JARS = {
     "ru_ru", "uk_ua", "be_by", "kk_kz", "en_us", "de_de", "fr_fr", "es_es",
@@ -59,14 +72,6 @@ def default_settings() -> dict[str, Any]:
         "sourceLang": mlp.DEFAULT_SOURCE,
         "prune": False,
         "lang": mlp.DEFAULT_TARGET_LANG,
-        "model": mlp.DEFAULT_MODEL,
-        "batchSize": 20,
-        "limit": 0,
-        "force": False,
-        "timeout": 120.0,
-        "retries": 4,
-        "keyBackend": "auto",
-        "verifyKey": True,
         "mcVersion": "1.21.1",
         "packFormat": "",
         "outZip": "",
@@ -85,11 +90,10 @@ def _sanitize_settings(raw: dict[str, Any]) -> dict[str, Any]:
     if not isinstance(raw, dict):
         return result
     str_keys = (
-        "modsDir", "translationsPath", "sourceLang", "lang", "model",
-        "keyBackend", "mcVersion", "packFormat", "outZip", "copyTo",
-        "packName", "description", "renderer",
+        "modsDir", "translationsPath", "sourceLang", "lang", "mcVersion",
+        "packFormat", "outZip", "copyTo", "packName", "description", "renderer",
     )
-    bool_keys = ("prune", "force", "verifyKey", "strict")
+    bool_keys = ("prune", "strict")
     for key in str_keys:
         value = raw.get(key)
         if isinstance(value, str) and len(value) <= 4096:
@@ -98,29 +102,14 @@ def _sanitize_settings(raw: dict[str, Any]) -> dict[str, Any]:
         if isinstance(raw.get(key), bool):
             result[key] = raw[key]
 
-    def clamp_int(key: str, lo: int, hi: int) -> None:
-        value = raw.get(key)
-        if isinstance(value, (int, float)) and not isinstance(value, bool):
-            result[key] = max(lo, min(hi, int(value)))
-
-    clamp_int("batchSize", 1, 100)
-    clamp_int("limit", 0, 1_000_000)
-    clamp_int("retries", 1, 20)
-    timeout = raw.get("timeout")
-    if isinstance(timeout, (int, float)) and not isinstance(timeout, bool):
-        result["timeout"] = max(1.0, min(3600.0, float(timeout)))
     interval = raw.get("watchInterval")
     if isinstance(interval, (int, float)) and not isinstance(interval, bool):
         result["watchInterval"] = max(0.2, min(60.0, float(interval)))
 
-    if result["keyBackend"] not in ("auto", "keyring", "vault"):
-        result["keyBackend"] = "auto"
     if result["renderer"] not in ("auto", "vulkan", "opengl"):
         result["renderer"] = "auto"
     if not result["lang"].strip():
         result["lang"] = mlp.DEFAULT_TARGET_LANG
-    if not result["model"].strip():
-        result["model"] = mlp.DEFAULT_MODEL
     if not result["sourceLang"].strip():
         result["sourceLang"] = mlp.DEFAULT_SOURCE
     if not result["packName"].strip():
@@ -285,7 +274,7 @@ def _classify_log(text: str) -> str:
     if low.startswith(("предупреждение", "остановлено", "внимание")):
         return "warn"
     if low.startswith((
-        "готово", "ресурспак собран", "ключ принят", "api-ключ сохранён",
+        "готово", "ресурспак собран", "файл перевода сохранён",
         "извлечение завершено", "скопировано",
     )):
         return "success"
@@ -325,23 +314,6 @@ def _opt_bool(opts: dict[str, Any], key: str, default: bool = False) -> bool:
     return bool(value)
 
 
-def _opt_int(
-    opts: dict[str, Any], key: str, default: int, lo: int | None = None, hi: int | None = None
-) -> int:
-    value = opts.get(key, default)
-    try:
-        if isinstance(value, bool):
-            raise ValueError
-        result = int(float(value))
-    except (TypeError, ValueError):
-        result = default
-    if lo is not None:
-        result = max(lo, result)
-    if hi is not None:
-        result = min(hi, result)
-    return result
-
-
 def _opt_float(
     opts: dict[str, Any],
     key: str,
@@ -363,18 +335,157 @@ def _opt_float(
     return result
 
 
+class _MonacoAssetHandler(http.server.SimpleHTTPRequestHandler):
+    """Serve the bundled Monaco assets to Qt WebEngine on loopback only."""
+
+    extensions_map = {
+        **http.server.SimpleHTTPRequestHandler.extensions_map,
+        ".js": "text/javascript; charset=utf-8",
+        ".mjs": "text/javascript; charset=utf-8",
+        ".css": "text/css; charset=utf-8",
+        ".json": "application/json; charset=utf-8",
+        ".html": "text/html; charset=utf-8",
+        ".svg": "image/svg+xml",
+        ".ttf": "font/ttf",
+        ".woff": "font/woff",
+        ".woff2": "font/woff2",
+    }
+
+    def log_message(self, format: str, *args: Any) -> None:  # noqa: A002
+        if os.environ.get("MC_LANG_PACK_DEBUG"):
+            super().log_message(format, *args)
+
+    def do_GET(self) -> None:  # noqa: N802
+        if self.path.split("?", 1)[0] == "/favicon.ico":
+            self.send_response(204)
+            self.end_headers()
+            return
+        super().do_GET()
+
+    def end_headers(self) -> None:
+        self.send_header("Cache-Control", "no-store")
+        self.send_header("X-Content-Type-Options", "nosniff")
+        super().end_headers()
+
+
+class MonacoAssetServer:
+    """Tiny loopback HTTP server for static Monaco files.
+
+    Qt WebEngine needs a real HTTP origin for ES modules and workers; file://
+    blocks module workers. Serving only the bundled static assets on a random
+    127.0.0.1 port keeps the editor fully offline.
+    """
+
+    def __init__(self, root: Path) -> None:
+        self.root = Path(root)
+        self._server: http.server.ThreadingHTTPServer | None = None
+        self._thread: threading.Thread | None = None
+        self.url = ""
+
+    def start(self) -> str:
+        if not (self.root / "index.html").is_file() or not (self.root / "vs" / "loader.js").is_file():
+            raise mlp.PackError(
+                f"Ресурсы редактора Monaco не найдены в {self.root}. "
+                "Переустанови приложение или зависимости."
+            )
+        handler = functools.partial(_MonacoAssetHandler, directory=str(self.root))
+        server = http.server.ThreadingHTTPServer(("127.0.0.1", 0), handler)
+        server.daemon_threads = True
+        port = server.server_address[1]
+        self._server = server
+        self.url = f"http://127.0.0.1:{port}/index.html"
+        self._thread = threading.Thread(
+            target=server.serve_forever,
+            kwargs={"poll_interval": 0.2},
+            daemon=True,
+            name="mc-lang-pack-monaco-http",
+        )
+        self._thread.start()
+        return self.url
+
+    def stop(self) -> None:
+        server = self._server
+        self._server = None
+        self._thread = None
+        if server is not None:
+            try:
+                server.shutdown()
+            except Exception:
+                pass
+            try:
+                server.server_close()
+            except Exception:
+                pass
+
+
+class MonacoBridge(QObject):
+    """QWebChannel bridge between Monaco (JavaScript) and QML/Python."""
+
+    webReady = Signal()
+    stateChanged = Signal(bool, bool, int, int, int, int, str)
+    cursorChanged = Signal(int, int)
+    documentPushed = Signal(str, str)
+    saveRequested = Signal(str)
+    commandRequested = Signal(str)
+    infoMessage = Signal(str)
+    errorReported = Signal(str)
+    savedConfirmed = Signal()
+
+    @Slot()
+    def markWebReady(self) -> None:
+        self.webReady.emit()
+
+    @Slot(bool, bool, int, int, int, int, str)
+    def reportState(
+        self,
+        dirty: bool,
+        valid: bool,
+        total: int,
+        translated: int,
+        pending: int,
+        namespaces: int,
+        error: str,
+    ) -> None:
+        self.stateChanged.emit(
+            dirty, valid, total, translated, pending, namespaces, error
+        )
+
+    @Slot(int, int)
+    def reportCursor(self, line: int, column: int) -> None:
+        self.cursorChanged.emit(line, column)
+
+    @Slot(str, str)
+    def pushDocument(self, path: str, text: str) -> None:
+        self.documentPushed.emit(path, text)
+
+    @Slot(str)
+    def requestSave(self, text: str) -> None:
+        self.saveRequested.emit(text)
+
+    @Slot(str)
+    def sendCommand(self, command: str) -> None:
+        self.commandRequested.emit(command)
+
+    @Slot(str)
+    def reportInfo(self, message: str) -> None:
+        self.infoMessage.emit(message)
+
+    @Slot(str)
+    def reportError(self, message: str) -> None:
+        self.errorReported.emit(message)
+
+    @Slot()
+    def confirmSaved(self) -> None:
+        self.savedConfirmed.emit()
+
+
 class Backend(QObject):
     logLine = Signal(str, str)
     busyChanged = Signal()
     statsChanged = Signal()
-    keyStatusChanged = Signal()
     extractFinished = Signal("QVariantMap")
-    translateProgress = Signal("QVariantMap")
-    translationFinished = Signal("QVariantMap")
     buildFinished = Signal("QVariantMap")
     operationFailed = Signal(str, str)
-    keyActionFinished = Signal(bool, str)
-    vaultPasswordRequired = Signal(str, str)
     watchStateChanged = Signal(bool, str)
 
     def __init__(
@@ -384,25 +495,23 @@ class Backend(QObject):
         renderer_choice: str = "auto",
         actual_renderer: str = "opengl",
         settings: dict[str, Any] | None = None,
+        monaco_url: str = "",
     ) -> None:
         super().__init__()
         self._settings = _sanitize_settings(settings or load_settings())
         self._renderer_label = renderer_label
         self._renderer_choice = renderer_choice
         self._actual_renderer = actual_renderer
+        self._monaco_url = monaco_url
         self._events: queue.Queue[tuple[str, Any]] = queue.Queue()
         self._busy_kind = ""
-        self._cancel_event = threading.Event()
         self._watch_stop = threading.Event()
         self._watch_thread: threading.Thread | None = None
-        self._watch_pause = threading.Event()
-        self._key_status: dict[str, Any] = {}
         self._stats_cache: dict[str, Any] = {}
         self._timer = QTimer(self)
         self._timer.setInterval(40)
         self._timer.timeout.connect(self._poll_events)
         self._timer.start()
-        self.refreshKeyStatus()
 
     # ------------------------------------------------------------------
     # Properties and simple slots
@@ -431,6 +540,10 @@ class Backend(QObject):
     @Property(str, constant=True)
     def actualRenderer(self) -> str:
         return self._actual_renderer
+
+    @Property(str, constant=True)
+    def monacoUrl(self) -> str:
+        return self._monaco_url
 
     @Slot(result="QVariantMap")
     def getSettings(self) -> dict[str, Any]:
@@ -494,27 +607,12 @@ class Backend(QObject):
             self.statsChanged.emit()
         elif kind == "extract_done":
             self._set_busy("")
+            self._stats_cache = {}
             self.extractFinished.emit(payload)
             self.statsChanged.emit()
         elif kind == "extract_error":
             self._set_busy("")
             self.operationFailed.emit("extract", payload)
-        elif kind == "translate_progress":
-            self.translateProgress.emit(payload)
-        elif kind == "translate_done":
-            self._watch_pause.clear()
-            self._set_busy("")
-            self.translationFinished.emit(payload)
-            self.statsChanged.emit()
-        elif kind == "translate_error":
-            self._watch_pause.clear()
-            self._set_busy("")
-            self.operationFailed.emit("translate", payload)
-        elif kind == "vault_required":
-            purpose, message = payload
-            self._watch_pause.clear()
-            self._set_busy("")
-            self.vaultPasswordRequired.emit(purpose, message)
         elif kind == "build_done":
             if payload.get("source") == "main":
                 self._set_busy("")
@@ -527,14 +625,6 @@ class Backend(QObject):
                 self.operationFailed.emit("build", message)
             else:
                 self.logLine.emit(f"Ошибка автосборки: {message}", "error")
-        elif kind == "key_done":
-            self._set_busy("")
-            ok, message = payload
-            self.refreshKeyStatus()
-            self.keyActionFinished.emit(ok, message)
-        elif kind == "key_error":
-            self._set_busy("")
-            self.keyActionFinished.emit(False, payload)
         elif kind == "watch_state":
             enabled, message = payload
             self.watchStateChanged.emit(enabled, message)
@@ -581,8 +671,7 @@ class Backend(QObject):
         for entries in data.values():
             for item in entries.values():
                 total += 1
-                has_translation = bool(item["translation"].strip())
-                if has_translation:
+                if item["translation"].strip():
                     translated += 1
                 elif item["source"].strip():
                     pending += 1
@@ -605,62 +694,82 @@ class Backend(QObject):
         return self._compute_stats(path)
 
     # ------------------------------------------------------------------
-    # API key status / actions
+    # Editor file access
     # ------------------------------------------------------------------
 
-    def _compute_key_status(self) -> dict[str, Any]:
-        env_name = mlp.MISTRAL_ENV_VAR
-        env_set = bool(os.environ.get(env_name))
-        backend_name = mlp.keyring_backend_name()
-        keyring_available = backend_name is not None
-        keyring_has = False
-        if keyring_available:
-            try:
-                keyring_has = mlp.keyring_get_key() is not None
-            except Exception:
-                keyring_has = False
-        vault = mlp.vault_path()
-        vault_exists = vault.is_file()
-        perm_warning = ""
-        if vault_exists and os.name != "nt":
-            try:
-                mode = stat.S_IMODE(vault.stat().st_mode)
-                if mode & 0o077:
-                    perm_warning = f"слишком широкие права {oct(mode)} (нужно 0o600)"
-            except OSError:
-                pass
-        if env_set:
-            active = "env"
-        elif keyring_has:
-            active = "keyring"
-        elif vault_exists:
-            active = "vault"
-        else:
-            active = "none"
-        return {
-            "envSet": env_set,
-            "envName": env_name,
-            "keyringAvailable": keyring_available,
-            "keyringBackend": backend_name or "",
-            "keyringHasKey": keyring_has,
-            "vaultPath": str(vault),
-            "vaultExists": vault_exists,
-            "vaultPermWarning": perm_warning,
-            "activeSource": active,
-            "vaultNeedsPassword": active == "vault",
-            "vaultMinPasswordLen": mlp.VAULT_MIN_PASSWORD_LEN,
+    @Slot(str, result="QVariantMap")
+    def readEditorFile(self, path_str: str) -> dict[str, Any]:
+        path_text = str(path_str or "")
+        result: dict[str, Any] = {
+            "ok": False, "exists": False, "path": path_text, "text": "",
+            "error": "", "mtime": 0, "size": 0,
         }
+        if not path_text.strip():
+            result["error"] = "Файл перевода не указан"
+            return result
+        path = Path(path_text).expanduser()
+        result["path"] = str(path)
+        try:
+            st = path.stat()
+        except FileNotFoundError:
+            result["error"] = "Файл перевода ещё не создан — выполни извлечение строк."
+            return result
+        except OSError as exc:
+            result["error"] = f"Не удалось прочитать файл: {exc}"
+            return result
+        if not path.is_file():
+            result["error"] = f"Это не файл: {path}"
+            return result
+        try:
+            text = path.read_text(encoding="utf-8-sig")
+        except UnicodeDecodeError:
+            result["error"] = "Файл перевода не в кодировке UTF-8"
+            return result
+        except OSError as exc:
+            result["error"] = f"Не удалось прочитать файл: {exc}"
+            return result
+        result.update(ok=True, exists=True, text=text, mtime=st.st_mtime_ns, size=st.st_size)
+        return result
 
-    @Slot()
-    def refreshKeyStatus(self) -> None:
-        self._key_status = self._compute_key_status()
-        self.keyStatusChanged.emit()
-
-    @Slot(result="QVariantMap")
-    def keyStatus(self) -> dict[str, Any]:
-        if not self._key_status:
-            self._key_status = self._compute_key_status()
-        return dict(self._key_status)
+    @Slot(str, str, result="QVariantMap")
+    def saveEditorFile(self, path_str: str, text: str) -> dict[str, Any]:
+        path_text = str(path_str or "")
+        result: dict[str, Any] = {
+            "ok": False, "path": path_text, "error": "", "mtime": 0, "size": 0,
+            "total": 0, "translated": 0, "pending": 0, "namespaces": 0,
+        }
+        if not path_text.strip():
+            result["error"] = "Файл перевода не указан"
+            return result
+        path = Path(path_text).expanduser()
+        result["path"] = str(path)
+        try:
+            data = mlp.parse_translations_text(str(text), path)
+        except mlp.PackError as exc:
+            result["error"] = str(exc)
+            return result
+        try:
+            mlp.atomic_write_text(path, str(text))
+            st = path.stat()
+        except (OSError, mlp.PackError) as exc:
+            result["error"] = f"Не удалось сохранить файл: {exc}"
+            return result
+        total = translated = pending = 0
+        for entries in data.values():
+            for item in entries.values():
+                total += 1
+                if item["translation"].strip():
+                    translated += 1
+                elif item["source"].strip():
+                    pending += 1
+        result.update(
+            ok=True, mtime=st.st_mtime_ns, size=st.st_size, total=total,
+            translated=translated, pending=pending, namespaces=len(data),
+        )
+        self._stats_cache = {}
+        self._main_log(f"Файл перевода сохранён: {path} ({translated}/{total} переведено)", "success")
+        self.statsChanged.emit()
+        return result
 
     def _start_worker(self, kind: str, target, *args) -> bool:
         if self._busy_kind:
@@ -753,208 +862,6 @@ class Backend(QObject):
             ))
         except Exception as exc:
             self._events.put(("extract_error", _friendly_error(exc)))
-
-    # ------------------------------------------------------------------
-    # Translate
-    # ------------------------------------------------------------------
-
-    @Slot("QVariantMap", str)
-    def startTranslate(self, opts: dict[str, Any], vault_password: str = "") -> None:
-        if self._busy_kind:
-            self._main_log("Дождись завершения текущей операции.", "warn")
-            return
-        self._cancel_event.clear()
-        self._watch_pause.set()
-        self._start_worker("translate", self._worker_translate, dict(opts or {}), vault_password)
-
-    @Slot()
-    def cancelTranslate(self) -> None:
-        if self._busy_kind == "translate":
-            self._cancel_event.set()
-            self._main_log(
-                "Останавливаю после текущего пакета (уже переведённое сохранится)…",
-                "warn",
-            )
-
-    def _worker_translate(self, opts: dict[str, Any], vault_password: str) -> None:
-        api_key = ""
-        try:
-            translations_path = Path(
-                _req_str(opts, "translationsPath", "файл перевода")
-            ).expanduser()
-            lang = _opt_str(opts, "lang", mlp.DEFAULT_TARGET_LANG).strip() or mlp.DEFAULT_TARGET_LANG
-            model = _opt_str(opts, "model", mlp.DEFAULT_MODEL).strip() or mlp.DEFAULT_MODEL
-            batch_size = _opt_int(opts, "batchSize", 20, 1, 100)
-            limit_value = _opt_int(opts, "limit", 0, 0, 1_000_000)
-            limit = limit_value if limit_value > 0 else None
-            force = _opt_bool(opts, "force", False)
-            timeout_s = _opt_float(opts, "timeout", 120.0, 1.0, 3600.0)
-            retries = _opt_int(opts, "retries", 4, 1, 20)
-            dry_run = _opt_bool(opts, "dryRun", False)
-
-            if not dry_run:
-                try:
-                    api_key, key_source = mlp.acquire_api_key_configured(
-                        vault_password or None
-                    )
-                except (mlp.VaultPasswordRequired, mlp.VaultPasswordError) as exc:
-                    self._events.put(("vault_required", ("translate", str(exc))))
-                    return
-                if not translations_path.is_file():
-                    raise mlp.PackError(
-                        f"Файл перевода не найден: {translations_path}. Сначала извлеки строки."
-                    )
-            else:
-                key_source = ""
-
-            stats = mlp.translate_file(
-                translations_path,
-                lang=lang,
-                model=model,
-                batch_size=batch_size,
-                limit=limit,
-                force=force,
-                timeout_s=timeout_s,
-                max_retries=retries,
-                dry_run=dry_run,
-                key_loader=lambda: (api_key, key_source),
-                sleep_fn=time.sleep,
-                log=lambda message: self._worker_log(message),
-                warn=lambda message: self._worker_log(message, "warn"),
-                should_stop=self._cancel_event.is_set,
-                progress=lambda p: self._events.put(("translate_progress", p)),
-            )
-            failures = [
-                {"namespace": item.namespace, "key": item.key, "reason": reason}
-                for item, reason in stats.failed[:300]
-            ]
-            result = {
-                "pendingTotal": stats.pending_total,
-                "selected": stats.selected,
-                "translated": stats.translated,
-                "failedCount": len(stats.failed),
-                "failures": failures,
-                "usage": dict(stats.usage),
-                "dryRun": stats.dry_run,
-                "cancelled": stats.cancelled,
-                "model": model,
-                "lang": lang,
-                "batchSize": batch_size,
-            }
-            self._events.put(("translate_done", result))
-        except Exception as exc:
-            message = _friendly_error(exc)
-            if api_key:
-                message = mlp.redact_secret(message, api_key)
-            self._events.put(("translate_error", message))
-
-    # ------------------------------------------------------------------
-    # Key actions
-    # ------------------------------------------------------------------
-
-    @Slot("QVariantMap")
-    def saveKey(self, opts: dict[str, Any]) -> None:
-        self._start_worker("key", self._worker_save_key, dict(opts or {}))
-
-    def _worker_save_key(self, opts: dict[str, Any]) -> None:
-        secret = ""
-        try:
-            from_env = _opt_bool(opts, "fromEnv", False)
-            if from_env:
-                env_value = os.environ.get(mlp.MISTRAL_ENV_VAR)
-                if not env_value:
-                    raise mlp.PackError(
-                        f"Переменная окружения {mlp.MISTRAL_ENV_VAR} не задана"
-                    )
-                secret = mlp.normalize_api_key(env_value)
-            else:
-                raw_key = _opt_str(opts, "apiKey", "")
-                if not raw_key.strip():
-                    raise mlp.PackError("Введи API-ключ Mistral")
-                secret = mlp.normalize_api_key(raw_key)
-            backend = _opt_str(opts, "backend", "auto").strip() or "auto"
-            if backend not in ("auto", "keyring", "vault"):
-                raise mlp.PackError("Неизвестное хранилище ключа")
-            verify = _opt_bool(opts, "verify", True)
-            vault_password = _opt_str(opts, "vaultPassword", "")
-            vault_password2 = _opt_str(opts, "vaultPassword2", "")
-            needs_vault = backend == "vault" or (
-                backend == "auto" and not mlp.keyring_available()
-            )
-            if needs_vault:
-                if len(vault_password) < mlp.VAULT_MIN_PASSWORD_LEN:
-                    raise mlp.PackError(
-                        f"Мастер-пароль должен быть не короче "
-                        f"{mlp.VAULT_MIN_PASSWORD_LEN} символов"
-                    )
-                if vault_password != vault_password2:
-                    raise mlp.PackError("Мастер-пароли не совпадают")
-            if verify:
-                self._worker_log("Проверяю ключ запросом GET /v1/models …")
-                mlp.verify_mistral_key(secret)
-                self._worker_log("Ключ принят Mistral API.", "success")
-            _stored_backend, description = mlp.store_api_key(
-                secret,
-                backend=backend,
-                vault_password=vault_password if needs_vault else None,
-            )
-            message = f"API-ключ сохранён: {description}"
-            if from_env:
-                message += (
-                    f". Совет: убери {mlp.MISTRAL_ENV_VAR} из окружения и профиля shell, "
-                    "чтобы ключ не хранился в двух местах."
-                )
-            self._events.put(("key_done", (True, message)))
-        except Exception as exc:
-            message = _friendly_error(exc)
-            if secret:
-                message = mlp.redact_secret(message, secret)
-            self._events.put(("key_error", message))
-
-    @Slot(str)
-    def checkStoredKey(self, vault_password: str = "") -> None:
-        self._start_worker("key", self._worker_check_key, vault_password)
-
-    def _worker_check_key(self, vault_password: str) -> None:
-        api_key = ""
-        try:
-            try:
-                api_key, source = mlp.acquire_api_key_configured(vault_password or None)
-            except (mlp.VaultPasswordRequired, mlp.VaultPasswordError) as exc:
-                self._events.put(("vault_required", ("key_check", str(exc))))
-                return
-            self._worker_log("Проверяю ключ запросом GET /v1/models …")
-            mlp.verify_mistral_key(api_key)
-            message = (
-                f"Ключ принят Mistral API. Источник: {source}. "
-                "Значение ключа не выводится."
-            )
-            self._events.put(("key_done", (True, message)))
-        except Exception as exc:
-            message = _friendly_error(exc)
-            if api_key:
-                message = mlp.redact_secret(message, api_key)
-            self._events.put(("key_error", message))
-
-    @Slot()
-    def deleteKeys(self) -> None:
-        self._start_worker("key", self._worker_delete_keys)
-
-    def _worker_delete_keys(self) -> None:
-        try:
-            removed = mlp.delete_stored_keys()
-            if removed:
-                message = "Удалено: " + ", ".join(removed)
-            else:
-                message = "Сохранённых ключей Mistral не найдено."
-            if os.environ.get(mlp.MISTRAL_ENV_VAR):
-                message += (
-                    f". Переменная {mlp.MISTRAL_ENV_VAR} всё ещё задана в окружении — "
-                    "сними её в shell."
-                )
-            self._events.put(("key_done", (True, message)))
-        except Exception as exc:
-            self._events.put(("key_error", _friendly_error(exc)))
 
     # ------------------------------------------------------------------
     # Build and watch
@@ -1097,9 +1004,6 @@ class Backend(QObject):
         last_digest: str | None = None
         missing_reported = False
         while not stop.is_set():
-            if self._watch_pause.is_set():
-                stop.wait(0.2)
-                continue
             digest: str | None = None
             try:
                 digest = hashlib.sha256(path.read_bytes()).hexdigest()
@@ -1121,7 +1025,6 @@ class Backend(QObject):
 
     @Slot()
     def shutdown(self) -> None:
-        self._cancel_event.set()
         self._stop_watch_thread()
         try:
             self._timer.stop()
@@ -1168,6 +1071,17 @@ def run_gui(renderer: str | None = None) -> int:
     else:
         QQuickWindow.setGraphicsApi(QSGRendererInterface.GraphicsApi.OpenGL)
 
+    # Qt WebEngine embeds a Chromium process. The bundled page is fully offline
+    # and served from 127.0.0.1. On Linux the Chromium sandbox is frequently
+    # unavailable (AppImage, containers, restricted user namespaces), so disable
+    # it unless the user explicitly overrides the variable. This also keeps the
+    # offscreen CI smoke test working as root.
+    if sys.platform.startswith("linux"):
+        os.environ.setdefault("QTWEBENGINE_DISABLE_SANDBOX", "1")
+
+    # Qt WebEngine must be initialized before the QGuiApplication is created.
+    QtWebEngineQuick.initialize()
+
     app = QGuiApplication.instance()
     if app is None:
         app = QGuiApplication(sys.argv[:1])
@@ -1191,41 +1105,70 @@ def run_gui(renderer: str | None = None) -> int:
     # platforms (Material's floating placeholder clashes with custom fields).
     QQuickStyle.setStyle("Basic")
 
-    backend = Backend(
-        renderer_label="Vulkan" if actual_renderer == "vulkan" else "OpenGL",
-        renderer_choice=renderer_choice,
-        actual_renderer=actual_renderer,
-        settings=settings,
-    )
-    # Keep both objects alive until the application object is destroyed, so
-    # QML bindings don't see a null `backend` during engine teardown.
-    backend.setParent(app)
-    engine = QQmlApplicationEngine(app)
-    engine.warnings.connect(_qml_error_handler)
-    engine.rootContext().setContextProperty("backend", backend)
-    engine.load(QUrl.fromLocalFile(str(QML_DIR / "Main.qml")))
-    if not engine.rootObjects():
-        raise mlp.PackError(
-            "Не удалось загрузить графический интерфейс. Проверь установку PySide6 "
-            "(pip install -r requirements.txt) и запусти с MC_LANG_PACK_DEBUG=1."
+    asset_server = MonacoAssetServer(MONACO_DIR)
+    try:
+        monaco_url = asset_server.start()
+    except Exception as exc:
+        asset_server.stop()
+        raise mlp.PackError(_friendly_error(exc)) from None
+
+    try:
+        backend = Backend(
+            renderer_label="Vulkan" if actual_renderer == "vulkan" else "OpenGL",
+            renderer_choice=renderer_choice,
+            actual_renderer=actual_renderer,
+            settings=settings,
+            monaco_url=monaco_url,
         )
-    app.aboutToQuit.connect(backend.shutdown)
+        bridge = MonacoBridge()
+        # Keep both objects alive until the application object is destroyed, so
+        # QML/WebChannel bindings don't see null objects during engine teardown.
+        backend.setParent(app)
+        bridge.setParent(app)
+        engine = QQmlApplicationEngine(app)
+        engine.warnings.connect(_qml_error_handler)
+        engine.rootContext().setContextProperty("backend", backend)
+        engine.rootContext().setContextProperty("editorBridge", bridge)
+        engine.load(QUrl.fromLocalFile(str(QML_DIR / "Main.qml")))
+        if not engine.rootObjects():
+            raise mlp.PackError(
+                "Не удалось загрузить графический интерфейс. Проверь установку "
+                "PySide6-WebEngine (pip install -r requirements.txt) и запусти "
+                "с MC_LANG_PACK_DEBUG=1."
+            )
+        app.aboutToQuit.connect(backend.shutdown)
 
-    smoke_ms = os.environ.get("MC_LANG_PACK_SMOKE_EXIT_MS")
-    if smoke_ms:
-        try:
-            QTimer.singleShot(max(100, int(smoke_ms)), app.quit)
-        except ValueError:
-            pass
+        smoke_ms = os.environ.get("MC_LANG_PACK_SMOKE_EXIT_MS")
+        if smoke_ms:
+            def _smoke_exit() -> None:
+                report_path = os.environ.get("MC_LANG_PACK_SMOKE_REPORT")
+                if report_path:
+                    roots = engine.rootObjects()
+                    ready = bool(roots and roots[0].property("editorReady"))
+                    try:
+                        Path(report_path).write_text(
+                            json.dumps({"editorReady": ready}) + "\n",
+                            encoding="utf-8",
+                        )
+                    except OSError:
+                        pass
+                app.quit()
 
-    exit_code = int(app.exec())
-    # Destroy the QML tree while the context property still exists; otherwise
-    # Qt re-evaluates bindings after `backend` is cleared and prints TypeErrors.
-    for obj in list(engine.rootObjects()):
-        obj.deleteLater()
-    QCoreApplication.sendPostedEvents(None, QEvent.DeferredDelete)
-    QCoreApplication.processEvents()
-    return exit_code
+            try:
+                QTimer.singleShot(max(100, int(smoke_ms)), _smoke_exit)
+            except ValueError:
+                pass
+
+        exit_code = int(app.exec())
+        # Destroy the QML tree while the context properties still exist;
+        # otherwise Qt re-evaluates bindings after they are cleared.
+        for obj in list(engine.rootObjects()):
+            obj.deleteLater()
+        QCoreApplication.sendPostedEvents(None, QEvent.DeferredDelete)
+        QCoreApplication.processEvents()
+        return exit_code
+    finally:
+        asset_server.stop()
 
 
 if __name__ == "__main__":

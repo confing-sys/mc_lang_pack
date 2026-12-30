@@ -9,3 +9,4 @@ build-*/
 *.vault
 .env
 .env.*
+mod_translations.json

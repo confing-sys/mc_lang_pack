@@ -2,11 +2,11 @@
 Type=Application
 Name=mc_lang_pack
 Name[ru]=mc_lang_pack — перевод модов Minecraft
-Comment=Extract, translate with Mistral AI, and build a Minecraft resource pack
-Comment[ru]=Извлечение строк модов Minecraft, перевод через Mistral AI и сборка ресурспака
+Comment=Extract mod strings, edit translations in Monaco Editor, and build a Minecraft resource pack
+Comment[ru]=Извлечение строк модов Minecraft, редактирование переводов в Monaco Editor и сборка ресурспака
 Exec=mc-lang-pack
 Icon=io.github.confing_sys.mc_lang_pack
 Terminal=false
 Categories=Utility;
-Keywords=minecraft;mods;translate;mistral;resourcepack;
+Keywords=minecraft;mods;translation;monaco;editor;resourcepack;
 StartupNotify=true

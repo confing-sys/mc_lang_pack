@@ -22,17 +22,3 @@ var error = "#f87171"
 var errorSoft = "#2e1a1d"
 var info = "#65a9ff"
 var infoSoft = "#16243a"
-
-function sourceColor(source) {
-    if (source === "env") return warning
-    if (source === "keyring") return success
-    if (source === "vault") return info
-    return error
-}
-
-function sourceLabel(source) {
-    if (source === "env") return "MISTRAL_API_KEY"
-    if (source === "keyring") return "Системный keyring"
-    if (source === "vault") return "Зашифрованное хранилище"
-    return "Ключ не найден"
-}

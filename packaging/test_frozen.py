@@ -44,6 +44,11 @@ def main() -> int:
     if not exe.is_file():
         raise SystemExit(f"Executable not found: {exe}")
 
+    # Bundled editor resources must be present next to the executable.
+    resource_roots = [exe.parent, exe.parent / "_internal"]
+    if not any((root / "monaco" / "index.html").is_file() for root in resource_roots):
+        raise SystemExit(f"Monaco assets are missing from the bundle: {exe.parent}")
+
     with tempfile.TemporaryDirectory(prefix="mc_lang_pack_frozen_") as tmp_name:
         tmp = Path(tmp_name)
 
@@ -101,18 +106,26 @@ def main() -> int:
             if translated.get("item.alpha.ruby") != "Рубин":
                 raise SystemExit(f"unexpected translation: {translated}")
 
-        # 4. GUI startup with automatic exit. Offscreen + software backend
-        # works on headless CI runners and still exercises QML loading.
+        # 4. GUI startup with automatic exit. Offscreen + software backend works on
+        # headless CI runners and still exercises QML/WebEngine/Monaco loading.
+        smoke_report = tmp / "gui_smoke.json"
         run_frozen(
             exe,
             ["gui", "--renderer", "opengl"],
             env={
                 "QT_QPA_PLATFORM": "offscreen",
                 "QT_QUICK_BACKEND": "software",
-                "MC_LANG_PACK_SMOKE_EXIT_MS": "2000",
+                "MC_LANG_PACK_SMOKE_EXIT_MS": "6000",
+                "MC_LANG_PACK_SMOKE_REPORT": str(smoke_report),
             },
-            timeout=40.0,
+            timeout=45.0,
         )
+        try:
+            report = json.loads(smoke_report.read_text(encoding="utf-8"))
+        except (OSError, json.JSONDecodeError) as exc:
+            raise SystemExit(f"GUI smoke report missing: {exc}") from exc
+        if not report.get("editorReady"):
+            raise SystemExit(f"Monaco editor did not become ready: {report}")
 
     print(f"OK: frozen executable passed CLI and GUI smoke tests: {exe}")
     return 0

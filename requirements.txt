@@ -1,7 +1,4 @@
-# GUI (основной режим), перевод через Mistral AI и защищённое хранение ключа.
-# extract / build / watch работают на одной стандартной библиотеке Python,
-# но для окна и перевода установи всё из этого файла.
+# GUI (основной режим): Qt Quick + встроенный Monaco Editor из Qt WebEngine.
+# Команды extract / build / watch работают на одной стандартной библиотеке Python.
 PySide6-Essentials>=6.12,<7
-mistralai>=3.14,<4
-keyring>=25.7,<26
-cryptography>=51,<52
+PySide6-WebEngine>=6.12,<7

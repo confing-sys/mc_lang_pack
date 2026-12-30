@@ -54,7 +54,9 @@ ComboBox {
         height: 34
         highlighted: control.highlightedIndex === index
         contentItem: Text {
-            text: label
+            // `model` is a plain JS array of strings, so the delegate role is
+            // `modelData` (there is no `label` role in the delegate context).
+            text: modelData
             color: highlighted ? Theme.text : Theme.muted
             font.pixelSize: 13
             verticalAlignment: Text.AlignVCenter

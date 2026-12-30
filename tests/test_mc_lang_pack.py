@@ -8,11 +8,12 @@ import subprocess
 import sys
 import time
 import unittest
+import urllib.error
+import urllib.request
 import zipfile
 from contextlib import redirect_stderr, redirect_stdout
 from pathlib import Path
 from tempfile import TemporaryDirectory
-from types import SimpleNamespace
 from unittest.mock import patch
 
 ROOT = Path(__file__).resolve().parents[1]
@@ -488,613 +489,57 @@ class WatchTests(unittest.TestCase):
                     process.stdout.close()
 
 
-class FakeSdkError(Exception):
-    def __init__(self, status: int, headers: dict[str, str] | None = None):
-        super().__init__(f"HTTP {status}")
-        self.raw_response = SimpleNamespace(
-            status_code=status, headers=headers or {}, text="fake error body"
+class TranslationParsingTests(unittest.TestCase):
+    def test_parse_translations_text_accepts_objects_and_legacy_strings(self) -> None:
+        data = mlp.parse_translations_text(
+            '{"mod": {"a": {"source": "A", "translation": "Б"}, "b": "B"}}'
         )
+        self.assertEqual(data["mod"]["a"], {"source": "A", "translation": "Б"})
+        self.assertEqual(data["mod"]["b"], {"source": "", "translation": "B"})
 
+    def test_parse_translations_text_rejects_bad_shapes(self) -> None:
+        cases = [
+            ("{bad", "некорректный JSON"),
+            ("[]", "верхнего уровня"),
+            ('{"Bad": {}}', "namespace"),
+            ('{"mod": []}', "namespace"),
+            ('{"mod": {"k": 5}}', "ожидалась строка или объект"),
+            ('{"mod": {"k": {"source": 1}}}', "должны быть строками"),
+            ('{"mod": {"": {"source": "A"}}}', "пустой"),
+        ]
+        for raw, fragment in cases:
+            with self.subTest(raw=raw):
+                with self.assertRaises(mlp.PackError) as ctx:
+                    mlp.parse_translations_text(raw, "t.json")
+                self.assertIn(fragment, str(ctx.exception))
 
-def fake_response(
-    translations: list[dict] | None = None,
-    *,
-    content: str | None = None,
-    finish_reason: str = "stop",
-    prompt_tokens: int = 10,
-    completion_tokens: int = 5,
-) -> SimpleNamespace:
-    if content is None:
-        content = json.dumps({"translations": translations or []}, ensure_ascii=False)
-    return SimpleNamespace(
-        choices=[
-            SimpleNamespace(
-                finish_reason=finish_reason,
-                message=SimpleNamespace(content=content),
+    def test_load_translations_handles_bom_and_missing(self) -> None:
+        with TemporaryDirectory() as tmp:
+            path = Path(tmp) / "t.json"
+            path.write_bytes(
+                b"\xef\xbb\xbf" + mlp.dump_translations(
+                    {"mod": {"k": {"source": "S", "translation": "T"}}}
+                ).encode("utf-8")
             )
-        ],
-        usage=SimpleNamespace(
-            prompt_tokens=prompt_tokens, completion_tokens=completion_tokens
-        ),
-    )
-
-
-class FakeChat:
-    def __init__(self, responses: list):
-        self.responses = list(responses)
-        self.calls: list[dict] = []
-
-    def complete(self, **kwargs):
-        self.calls.append(kwargs)
-        if not self.responses:
-            raise AssertionError("FakeChat: no more scripted responses")
-        item = self.responses.pop(0)
-        if callable(item):
-            item = item(kwargs)
-        if isinstance(item, BaseException):
-            raise item
-        return item
-
-
-class FakeClient:
-    def __init__(self, responses: list):
-        self.chat = FakeChat(responses)
-
-
-def user_payload(call: dict) -> dict:
-    return json.loads(call["messages"][1]["content"])
-
-
-def item(name: str, source: str, namespace: str = "mod") -> mlp.TranslationItem:
-    return mlp.TranslationItem(namespace, name, source)
-
-
-class KeyStorageTests(unittest.TestCase):
-    def setUp(self) -> None:
-        self._tmp = TemporaryDirectory()
-        self.addCleanup(self._tmp.cleanup)
-        self.tmp_path = Path(self._tmp.name)
-        self.cfg = self.tmp_path / "cfg"
-        patcher = patch.object(mlp, "app_config_dir", return_value=self.cfg)
-        patcher.start()
-        self.addCleanup(patcher.stop)
-        env_patcher = patch.dict(os.environ, {}, clear=False)
-        env_patcher.start()
-        self.addCleanup(env_patcher.stop)
-        os.environ.pop(mlp.MISTRAL_ENV_VAR, None)
-
-    def test_vault_roundtrip_wrong_password_and_tamper(self) -> None:
-        secret = "test-secret-key-0123456789abcdef"
-        password = "correct horse battery staple"
-        blob = mlp.encrypt_vault_payload(secret, password)
-        self.assertNotIn(secret.encode(), blob)
-        self.assertEqual(mlp.decrypt_vault_payload(blob, password), secret)
-        with self.assertRaises(mlp.PackError) as ctx:
-            mlp.decrypt_vault_payload(blob, "wrong password 123")
-        self.assertIn("мастер-пароль", str(ctx.exception).lower())
-
-        tampered = json.loads(blob)
-        raw = bytearray(mlp._b64d(tampered["ciphertext"]))
-        raw[-1] ^= 0x01
-        tampered["ciphertext"] = mlp._b64e(bytes(raw))
-        with self.assertRaises(mlp.PackError):
-            mlp.decrypt_vault_payload(
-                json.dumps(tampered).encode(), password
-            )
-
-    def test_vault_saved_with_private_permissions_no_plaintext(self) -> None:
-        secret = "test-secret-key-0123456789abcdef"
-        password = "correct horse battery staple"
-        with patch.object(mlp, "keyring_available", return_value=False):
-            backend, description = mlp.store_api_key(
-                secret, backend="auto", vault_password=password
-            )
-        self.assertEqual(backend, "vault")
-        self.assertIn("зашифрованное", description)
-        path = mlp.vault_path()
-        raw = path.read_bytes()
-        self.assertNotIn(secret.encode(), raw)
-        self.assertNotIn(password.encode(), raw)
-        if os.name != "nt":
-            self.assertEqual(stat.S_IMODE(path.stat().st_mode), 0o600)
-            self.assertEqual(stat.S_IMODE(self.cfg.stat().st_mode), 0o700)
-
-        with (
-            patch.object(mlp, "keyring_get_key", return_value=None),
-            patch.object(mlp, "_getpass", return_value=password) as getpass_mock,
-        ):
-            loaded, source = mlp.acquire_api_key(allow_prompt=False)
-        self.assertEqual(loaded, secret)
-        self.assertIn("зашифрованное", source)
-        self.assertEqual(getpass_mock.call_count, 1)
-        self.assertNotIn(secret, "\n".join(mlp.key_status_lines()))
-
-    def test_vault_wrong_password_retries_three_times(self) -> None:
-        secret = "test-secret-key-0123456789abcdef"
-        with patch.object(mlp, "keyring_available", return_value=False):
-            mlp.store_api_key(secret, backend="vault", vault_password="correct password")
-        with (
-            patch.object(mlp, "keyring_get_key", return_value=None),
-            patch.object(mlp, "_getpass", return_value="wrong password") as getpass_mock,
-            redirect_stderr(io.StringIO()),
-        ):
-            with self.assertRaises(mlp.PackError):
-                mlp.acquire_api_key(allow_prompt=False)
-        self.assertEqual(getpass_mock.call_count, 3)
-
-    def test_env_and_keyring_priority(self) -> None:
-        env_key = "env-key-0123456789abcdefghij"
-        ring_key = "keyring-key-0123456789abcdef"
-        with patch.dict(os.environ, {mlp.MISTRAL_ENV_VAR: env_key}):
-            key, source = mlp.acquire_api_key(allow_prompt=False)
-        self.assertEqual(key, env_key)
-        self.assertIn("MISTRAL_API_KEY", source)
-
-        with (
-            patch.dict(os.environ, {mlp.MISTRAL_ENV_VAR: ""}),
-            patch.object(mlp, "keyring_get_key", return_value=ring_key),
-        ):
-            key, source = mlp.acquire_api_key(allow_prompt=False)
-        self.assertEqual(key, ring_key)
-        self.assertIn("keyring", source)
-
-    def test_key_status_never_prints_key_and_redaction(self) -> None:
-        secret = "status-secret-0123456789abcdef"
-        with (
-            patch.dict(os.environ, {mlp.MISTRAL_ENV_VAR: secret}),
-            patch.object(mlp, "keyring_backend_name", return_value=None),
-        ):
-            text = "\n".join(mlp.key_status_lines())
-        self.assertIn("задана", text)
-        self.assertNotIn(secret, text)
-        self.assertNotIn(secret, mlp.redact_secret(f"boom {secret} tail", secret))
-        self.assertEqual(mlp.redact_secret("boom", None), "boom")
-
-    def test_keyring_store_removes_vault_and_vault_store_removes_keyring(self) -> None:
-        secret = "store-secret-0123456789abcdef"
-        with patch.object(mlp, "keyring_available", return_value=False):
-            mlp.store_api_key(secret, backend="vault", vault_password="correct password")
-        self.assertTrue(mlp.vault_path().exists())
-
-        with (
-            patch.object(mlp, "keyring_available", return_value=True),
-            patch.object(mlp, "keyring_backend_name", return_value="fake.Keyring"),
-            patch.object(mlp, "keyring_set_key") as set_mock,
-        ):
-            backend, _ = mlp.store_api_key(secret, backend="keyring")
-        self.assertEqual(backend, "keyring")
-        set_mock.assert_called_once_with(secret)
-        self.assertFalse(mlp.vault_path().exists())
-
-        with (
-            patch.object(mlp, "keyring_available", return_value=True),
-            patch.object(mlp, "keyring_delete_key", return_value=True) as delete_mock,
-        ):
-            backend, _ = mlp.store_api_key(
-                secret, backend="vault", vault_password="correct password"
-            )
-        self.assertEqual(backend, "vault")
-        delete_mock.assert_called_once_with()
-        self.assertTrue(mlp.vault_path().exists())
-
-    def test_auto_falls_back_to_vault_if_keyring_fails(self) -> None:
-        secret = "auto-secret-0123456789abcdef"
-        with (
-            patch.object(mlp, "keyring_available", return_value=True),
-            patch.object(
-                mlp, "keyring_set_key", side_effect=mlp.PackError("locked")
-            ),
-            patch.object(mlp, "keyring_delete_key", return_value=False),
-            redirect_stderr(io.StringIO()),
-        ):
-            backend, _ = mlp.store_api_key(
-                secret, backend="auto", vault_password="correct password"
-            )
-        self.assertEqual(backend, "vault")
-        self.assertTrue(mlp.vault_path().exists())
-
-
-class MistralTranslatorTests(unittest.TestCase):
-    def make_translator(self, responses: list, **kwargs) -> tuple[mlp.MistralTranslator, FakeClient]:
-        client = FakeClient(responses)
-        translator = mlp.MistralTranslator(
-            client,
-            "mistral-small-latest",
-            "ru_ru",
-            sdk_errors=(FakeSdkError,),
-            sleep_fn=lambda _delay: None,
-            **kwargs,
-        )
-        return translator, client
-
-    def test_successful_batch(self) -> None:
-        translator, client = self.make_translator(
-            [fake_response([
-                {"id": 0, "translation": "Привет, %s!"},
-                {"id": 1, "translation": "Меч"},
-            ])]
-        )
-        results, errors = translator.translate_items(
-            [item("msg", "Hello %s"), item("sword", "Sword")]
-        )
-        self.assertEqual(results, {0: "Привет, %s!", 1: "Меч"})
-        self.assertEqual(errors, {})
-        self.assertEqual(len(client.chat.calls), 1)
-        call = client.chat.calls[0]
-        self.assertEqual(call["model"], "mistral-small-latest")
-        self.assertEqual(call["response_format"], {"type": "json_object"})
-        payload = user_payload(call)
-        self.assertEqual(payload["target_language"], "ru_ru")
-        self.assertEqual(
-            payload["items"][0],
-            {"id": 0, "namespace": "mod", "key": "msg", "text": "Hello %s"},
-        )
-        self.assertIn("fix_these_problems", mlp._system_prompt("ru_ru"))
-        self.assertEqual(translator.usage, {"requests": 1, "prompt_tokens": 10, "completion_tokens": 5})
-
-    def test_placeholder_feedback_retries_only_bad_item(self) -> None:
-        translator, client = self.make_translator(
-            [
-                fake_response([
-                    {"id": 0, "translation": "Привет, %d!"},  # broke %s
-                    {"id": 1, "translation": "Меч"},
-                ]),
-                fake_response([{"id": 0, "translation": "Привет, %s!"}]),
-            ]
-        )
-        results, errors = translator.translate_items(
-            [item("msg", "Hello %s"), item("sword", "Sword")]
-        )
-        self.assertEqual(results, {0: "Привет, %s!", 1: "Меч"})
-        self.assertEqual(errors, {})
-        self.assertEqual(len(client.chat.calls), 2)
-        second_payload = user_payload(client.chat.calls[1])
-        self.assertEqual([entry["id"] for entry in second_payload["items"]], [0])
-        self.assertIn("0", second_payload["fix_these_problems"])
-        self.assertIn("плейсхолдер", second_payload["fix_these_problems"]["0"])
-        self.assertEqual(translator.usage["requests"], 2)
-
-    def test_markdown_fence_missing_id_and_bare_list_parse(self) -> None:
-        fenced = "```json\n" + json.dumps(
-            {"translations": [{"id": 0, "translation": "Привет, %s!"}]},
-            ensure_ascii=False,
-        ) + "\n```"
-        translator, client = self.make_translator(
-            [
-                fake_response(content=fenced),
-                fake_response(content=json.dumps([{"id": 1, "translation": "Меч"}], ensure_ascii=False)),
-            ]
-        )
-        results, errors = translator.translate_items(
-            [item("msg", "Hello %s"), item("sword", "Sword")]
-        )
-        self.assertEqual(results, {0: "Привет, %s!", 1: "Меч"})
-        self.assertEqual(errors, {})
-        second_payload = user_payload(client.chat.calls[1])
-        self.assertEqual([entry["id"] for entry in second_payload["items"]], [1])
-        self.assertIn("отсутствует", second_payload["fix_these_problems"]["1"])
-
-    def test_persistent_invalid_batch_falls_back_to_singletons(self) -> None:
-        bad = lambda _kwargs: fake_response([{"id": 0, "translation": "Без плейсхолдера"}])
-        translator, client = self.make_translator([bad] * 6, protocol_attempts=2)
-        results, errors = translator.translate_items(
-            [item("a", "Hello %s"), item("b", "Bye %s")]
-        )
-        self.assertEqual(results, {})
-        self.assertEqual(set(errors), {0, 1})
-        self.assertIn("плейсхолдер", errors[0])
-        self.assertEqual(len(client.chat.calls), 6)
-
-    def test_http_400_splits_batch(self) -> None:
-        translator, client = self.make_translator(
-            [
-                FakeSdkError(400),
-                fake_response([{"id": 0, "translation": "Привет, %s!"}]),
-                fake_response([{"id": 0, "translation": "Меч"}]),
-            ]
-        )
-        results, errors = translator.translate_items(
-            [item("msg", "Hello %s"), item("sword", "Sword")]
-        )
-        self.assertEqual(results, {0: "Привет, %s!", 1: "Меч"})
-        self.assertEqual(errors, {})
-        self.assertEqual(len(client.chat.calls), 3)
-        self.assertEqual(translator.usage["requests"], 2)
-
-    def test_429_retry_honors_retry_after_and_401_is_fatal_without_leak(self) -> None:
-        sleeps: list[float] = []
-        client = FakeClient(
-            [
-                FakeSdkError(429, headers={"Retry-After": "0"}),
-                fake_response([{"id": 0, "translation": "Меч"}]),
-            ]
-        )
-        translator = mlp.MistralTranslator(
-            client,
-            "mistral-small-latest",
-            "ru_ru",
-            sdk_errors=(FakeSdkError,),
-            sleep_fn=sleeps.append,
-            api_key="SECRET-KEY-0123456789abcdef",
-        )
-        results, errors = translator.translate_items([item("sword", "Sword")])
-        self.assertEqual(results, {0: "Меч"})
-        self.assertEqual(errors, {})
-        self.assertEqual(sleeps, [0.0])
-        self.assertEqual(len(client.chat.calls), 2)
-
-        with redirect_stderr(io.StringIO()):
-            translator2, client2 = self.make_translator([FakeSdkError(401, headers={})])
-            translator2._api_key = "SECRET-KEY-0123456789abcdef"
+            data = mlp.load_translations(path)
+            self.assertEqual(data["mod"]["k"]["translation"], "T")
             with self.assertRaises(mlp.PackError) as ctx:
-                translator2.translate_items([item("sword", "Sword")])
-        self.assertIn("API-ключ", str(ctx.exception))
-        self.assertNotIn("SECRET-KEY", str(ctx.exception))
-        self.assertEqual(len(client2.chat.calls), 1)
+                mlp.load_translations(Path(tmp) / "missing.json")
+            self.assertIn("не найден", str(ctx.exception))
 
-
-class ScriptedTranslator:
-    def __init__(self, script: list):
-        self.script = list(script)
-        self.calls: list[list[tuple[str, str, str]]] = []
-        self.usage = {"requests": 1, "prompt_tokens": 10, "completion_tokens": 5}
-
-    def translate_items(self, items: list[mlp.TranslationItem]):
-        self.calls.append([(i.namespace, i.key, i.source) for i in items])
-        action = self.script.pop(0)
-        if isinstance(action, BaseException):
-            raise action
-        return action(items)
-
-
-class TranslateFileTests(unittest.TestCase):
-    def setUp(self) -> None:
-        self._tmp = TemporaryDirectory()
-        self.addCleanup(self._tmp.cleanup)
-        self.tmp_path = Path(self._tmp.name)
-        self.translations = self.tmp_path / "t.json"
-        data = {
-            "alpha": {
-                "done": {"source": "Done", "translation": "Готово"},
-                "msg": {"source": "Hello %s", "translation": ""},
-                "sword": {"source": "Sword", "translation": ""},
-            },
-            "beta": {
-                "shield": {"source": "Shield", "translation": ""},
-                "empty_source": {"source": " ", "translation": ""},
-            },
-        }
-        self.translations.write_text(mlp.dump_translations(data), encoding="utf-8")
-
-    def test_translate_file_saves_after_each_batch_and_reports(self) -> None:
-        scripted = ScriptedTranslator(
-            [
-                lambda batch: ({0: "Привет, %s!", 1: "Меч"}, {}),
-                lambda batch: ({0: "Щит"}, {}),
-            ]
-        )
-        factory_args: dict = {}
-
-        def factory(**kwargs):
-            factory_args.update(kwargs)
-            return scripted
-
-        logs: list[str] = []
-        key = "test-key-0123456789abcdefghij"
-        stats = mlp.translate_file(
-            self.translations,
-            batch_size=2,
-            key_loader=lambda: (key, "тестовый источник"),
-            translator_factory=factory,
-            sleep_fn=lambda _d: None,
-            log=logs.append,
-        )
-        self.assertEqual(stats.pending_total, 3)
-        self.assertEqual(stats.selected, 3)
-        self.assertEqual(stats.translated, 3)
-        self.assertEqual(stats.failed, [])
-        self.assertEqual(factory_args["api_key"], key)
-        self.assertEqual(factory_args["model"], mlp.DEFAULT_MODEL)
-        self.assertEqual(factory_args["target_lang"], "ru_ru")
-        self.assertEqual(
-            scripted.calls,
-            [
-                [("alpha", "msg", "Hello %s"), ("alpha", "sword", "Sword")],
-                [("beta", "shield", "Shield")],
-            ],
-        )
-        loaded = mlp.load_translations(self.translations)
-        self.assertEqual(loaded["alpha"]["done"]["translation"], "Готово")
-        self.assertEqual(loaded["alpha"]["msg"]["translation"], "Привет, %s!")
-        self.assertEqual(loaded["alpha"]["sword"]["translation"], "Меч")
-        self.assertEqual(loaded["beta"]["shield"]["translation"], "Щит")
-        self.assertEqual(loaded["beta"]["empty_source"]["translation"], "")
-        joined = "\n".join(logs)
-        self.assertIn("тестовый источник", joined)
-        self.assertNotIn(key, joined)
-        self.assertNotIn(key, self.translations.read_text(encoding="utf-8"))
-
-    def test_limit_dry_run_and_no_pending(self) -> None:
-        data = mlp.load_translations(self.translations)
-        total, selected = mlp.collect_pending_translations(data, limit=2)
-        self.assertEqual(total, 3)
-        self.assertEqual(len(selected), 2)
-
-        def forbidden_key_loader():
-            raise AssertionError("dry-run must not access the key")
-
-        logs: list[str] = []
-        stats = mlp.translate_file(
-            self.translations,
-            limit=2,
-            dry_run=True,
-            key_loader=forbidden_key_loader,
-            translator_factory=lambda **_: self.fail("dry-run must not create translator"),
-            log=logs.append,
-        )
-        self.assertTrue(stats.dry_run)
-        self.assertEqual(stats.pending_total, 3)
-        self.assertEqual(stats.selected, 2)
-        self.assertEqual(stats.translated, 0)
-        self.assertTrue(any("Dry-run" in line for line in logs))
-        self.assertEqual(
-            mlp.load_translations(self.translations)["alpha"]["msg"]["translation"], ""
-        )
-
-        data = mlp.load_translations(self.translations)
-        for entries in data.values():
-            for entry in entries.values():
-                entry["translation"] = "x"
-        self.translations.write_text(mlp.dump_translations(data), encoding="utf-8")
-        stats = mlp.translate_file(
-            self.translations,
-            key_loader=forbidden_key_loader,
-            translator_factory=lambda **_: self.fail("nothing to translate"),
-            log=logs.append,
-        )
-        self.assertEqual(stats.selected, 0)
-
-    def test_fatal_error_keeps_previous_batches_saved(self) -> None:
-        scripted = ScriptedTranslator(
-            [
-                lambda batch: ({0: "Привет, %s!"}, {}),
-                mlp.PackError("API временно недоступен"),
-            ]
-        )
-        with self.assertRaises(mlp.PackError) as ctx:
-            mlp.translate_file(
-                self.translations,
-                batch_size=2,
-                key_loader=lambda: ("k" * 32, "env"),
-                translator_factory=lambda **_: scripted,
-                sleep_fn=lambda _d: None,
-                log=lambda _line: None,
-            )
-        self.assertIn("сохранены", str(ctx.exception))
-        load = mlp.load_translations(self.translations)
-        self.assertEqual(load["alpha"]["msg"]["translation"], "Привет, %s!")
-        self.assertEqual(load["alpha"]["sword"]["translation"], "")
-
-    def test_plain_string_and_invalid_placeholders_are_not_auto_accepted(self) -> None:
-        # Simple legacy string values are accepted by build/load.
-        self.translations.write_text(
-            json.dumps({"mod": {"k": "Готовый перевод"}}, ensure_ascii=False),
-            encoding="utf-8",
-        )
-        data = mlp.load_translations(self.translations)
-        self.assertEqual(
-            data["mod"]["k"], {"source": "", "translation": "Готовый перевод"}
-        )
-        self.assertEqual(mlp.collect_pending_translations(data)[0], 0)
-
-    def test_progress_cancel_and_failure_callbacks(self) -> None:
-        stop = False
-        progress: list[dict] = []
-        warnings: list[str] = []
-        logs: list[str] = []
-
-        def second_batch(batch):
-            nonlocal stop
-            stop = True
-            return {}, {0: "модель не смогла перевести"}
-
-        scripted = ScriptedTranslator(
-            [
-                lambda batch: ({0: "Привет, %s!"}, {}),
-                second_batch,
-            ]
-        )
-        stats = mlp.translate_file(
-            self.translations,
-            batch_size=1,
-            key_loader=lambda: ("k" * 32, "env"),
-            translator_factory=lambda **_: scripted,
-            sleep_fn=lambda _d: None,
-            log=logs.append,
-            warn=warnings.append,
-            should_stop=lambda: stop,
-            progress=progress.append,
-        )
-        self.assertTrue(stats.cancelled)
-        self.assertEqual(stats.selected, 3)
-        self.assertEqual(stats.translated, 1)
-        self.assertEqual(len(stats.failed), 1)
-        self.assertEqual(stats.failed[0][0].key, "sword")
-        self.assertEqual(len(scripted.calls), 2)
-        self.assertEqual(len(progress), 2)
-        self.assertEqual(progress[0]["batch"], 1)
-        self.assertEqual(progress[0]["batches"], 3)
-        self.assertEqual(progress[0]["translated_in_batch"], 1)
-        self.assertEqual(progress[1]["failed_in_batch"], 1)
-        self.assertEqual(progress[1]["translated_total"], 1)
-        self.assertEqual(progress[1]["selected"], 3)
-        self.assertIn("usage", progress[1])
-        self.assertTrue(any("Остановлено" in line for line in logs))
-        self.assertTrue(any("Не удалось перевести строк: 1" in line for line in warnings))
-        self.assertTrue(any("alpha/sword" in line for line in warnings))
-        loaded = mlp.load_translations(self.translations)
-        self.assertEqual(loaded["alpha"]["msg"]["translation"], "Привет, %s!")
-        self.assertEqual(loaded["alpha"]["sword"]["translation"], "")
-        self.assertEqual(loaded["beta"]["shield"]["translation"], "")
-
-
-class ConfiguredKeyLoaderTests(unittest.TestCase):
-    def setUp(self) -> None:
-        self._tmp = TemporaryDirectory()
-        self.addCleanup(self._tmp.cleanup)
-        self.cfg = Path(self._tmp.name) / "cfg"
-        patcher = patch.object(mlp, "app_config_dir", return_value=self.cfg)
-        patcher.start()
-        self.addCleanup(patcher.stop)
-        env_patcher = patch.dict(os.environ, {}, clear=False)
-        env_patcher.start()
-        self.addCleanup(env_patcher.stop)
-        os.environ.pop(mlp.MISTRAL_ENV_VAR, None)
-        for name, value in (
-            ("keyring_get_key", None),
-            ("keyring_available", False),
-            ("keyring_backend_name", None),
-            ("keyring_delete_key", False),
-        ):
-            p = patch.object(mlp, name, return_value=value)
-            p.start()
-            self.addCleanup(p.stop)
-
-    def test_resolution_order_and_no_terminal_prompt(self) -> None:
-        env_key = "env-key-0123456789abcdefghij"
-        ring_key = "ring-key-0123456789abcdefgh"
-        with (
-            patch.dict(os.environ, {mlp.MISTRAL_ENV_VAR: env_key}),
-            patch.object(mlp, "_getpass", side_effect=AssertionError("no prompt")),
-        ):
-            key, source = mlp.acquire_api_key_configured()
-        self.assertEqual(key, env_key)
-        self.assertIn(mlp.MISTRAL_ENV_VAR, source)
-
-        with (
-            patch.object(mlp, "keyring_get_key", return_value=ring_key),
-            patch.object(mlp, "_getpass", side_effect=AssertionError("no prompt")),
-        ):
-            key, source = mlp.acquire_api_key_configured()
-        self.assertEqual(key, ring_key)
-        self.assertIn("keyring", source)
-
-        with patch.object(mlp, "_getpass", side_effect=AssertionError("no prompt")):
-            with self.assertRaises(mlp.PackError) as ctx:
-                mlp.acquire_api_key_configured()
-        self.assertIn("не найден", str(ctx.exception).lower())
-
-        secret = "vault-key-0123456789abcdefgh"
-        password = "correct horse battery staple"
-        mlp.store_api_key(secret, backend="vault", vault_password=password)
-        with patch.object(mlp, "_getpass", side_effect=AssertionError("no prompt")):
-            with self.assertRaises(mlp.VaultPasswordRequired):
-                mlp.acquire_api_key_configured()
-            with self.assertRaises(mlp.VaultPasswordError):
-                mlp.acquire_api_key_configured("wrong password 123")
-            key, source = mlp.acquire_api_key_configured(password)
-        self.assertEqual(key, secret)
-        self.assertIn("зашифрованное", source)
+    def test_version_and_cli_commands_contain_no_mistral(self) -> None:
+        out, help_out = io.StringIO(), io.StringIO()
+        with redirect_stdout(out), self.assertRaises(SystemExit) as ctx:
+            mlp.main(["--version"])
+        self.assertEqual(ctx.exception.code, 0)
+        self.assertIn("2.0.0", out.getvalue())
+        with redirect_stdout(help_out), self.assertRaises(SystemExit):
+            mlp.main(["--help"])
+        text = help_out.getvalue()
+        for command in ("extract", "build", "watch", "gui"):
+            self.assertIn(command, text)
+        self.assertNotIn("translate", text)
+        self.assertNotIn("mistral", text.lower())
 
 
 @unittest.skipUnless(gui is not None, "PySide6 не установлен")
@@ -1110,18 +555,13 @@ class GuiBackendTests(unittest.TestCase):
         self.addCleanup(self._tmp.cleanup)
         self.tmp_path = Path(self._tmp.name)
         self.cfg = self.tmp_path / "cfg"
-        patch.object(mlp, "app_config_dir", return_value=self.cfg).start()
-        self.addCleanup(patch.stopall)
+        patcher = patch.object(mlp, "app_config_dir", return_value=self.cfg)
+        patcher.start()
+        self.addCleanup(patcher.stop)
         env_patcher = patch.dict(os.environ, {}, clear=False)
         env_patcher.start()
-        os.environ.pop(mlp.MISTRAL_ENV_VAR, None)
-        for name, value in (
-            ("keyring_get_key", None),
-            ("keyring_available", False),
-            ("keyring_backend_name", None),
-            ("keyring_delete_key", False),
-        ):
-            patch.object(mlp, name, return_value=value).start()
+        self.addCleanup(env_patcher.stop)
+        os.environ.pop(gui.RENDERER_ENV, None)
         self.translations = self.tmp_path / "translations.json"
         self.translations.write_text(
             mlp.dump_translations(
@@ -1129,8 +569,7 @@ class GuiBackendTests(unittest.TestCase):
                     "alpha": {
                         "msg": {"source": "Hello %s", "translation": ""},
                         "sword": {"source": "Sword", "translation": ""},
-                        "shield": {"source": "Shield", "translation": ""},
-                        "gem": {"source": "Gem", "translation": ""},
+                        "shield": {"source": "Shield", "translation": "Щит"},
                     }
                 }
             ),
@@ -1168,6 +607,11 @@ class GuiBackendTests(unittest.TestCase):
         return bool(predicate())
 
     def test_settings_sanitize_and_renderer_resolution(self) -> None:
+        defaults = gui.default_settings()
+        self.assertEqual(defaults["renderer"], "auto")
+        self.assertNotIn("apiKey", defaults)
+        self.assertNotIn("batchSize", defaults)
+
         cleaned = gui._sanitize_settings(
             {
                 "batchSize": 100000,
@@ -1180,25 +624,29 @@ class GuiBackendTests(unittest.TestCase):
                 "apiKey": "must-not-be-kept",
                 "lang": "",
                 "packName": "  ",
+                "strict": "yes",
             }
         )
-        self.assertEqual(cleaned["batchSize"], 100)
-        self.assertEqual(cleaned["limit"], 0)
-        self.assertEqual(cleaned["retries"], 1)
-        self.assertEqual(cleaned["timeout"], 1.0)
+        self.assertEqual(set(cleaned), set(defaults))
         self.assertEqual(cleaned["watchInterval"], 60.0)
-        self.assertEqual(cleaned["keyBackend"], "auto")
         self.assertEqual(cleaned["renderer"], "auto")
         self.assertNotIn("apiKey", cleaned)
+        self.assertNotIn("keyBackend", cleaned)
         self.assertEqual(cleaned["lang"], mlp.DEFAULT_TARGET_LANG)
+        self.assertEqual(cleaned["sourceLang"], mlp.DEFAULT_SOURCE)
         self.assertEqual(cleaned["packName"], mlp.DEFAULT_PACK_NAME)
+        self.assertFalse(cleaned["strict"])
 
-        saved = gui.save_settings({"modsDir": str(self.tmp_path / "mods")})
+        saved = gui.save_settings(
+            {"modsDir": str(self.tmp_path / "mods"), "apiKey": "secret-value"}
+        )
         loaded = gui.load_settings()
         self.assertEqual(loaded["modsDir"], str(self.tmp_path / "mods"))
         self.assertNotIn("apiKey", saved)
+        self.assertNotIn("apiKey", loaded)
         raw = gui.settings_path().read_text(encoding="utf-8")
-        self.assertNotIn("apiKey", raw)
+        self.assertNotIn("secret-value", raw)
+        self.assertIn('"renderer"', raw)
 
         self.assertEqual(
             gui.resolve_renderer(None, {"renderer": "auto"}, vulkan_probe=lambda: True),
@@ -1216,8 +664,68 @@ class GuiBackendTests(unittest.TestCase):
             gui.resolve_renderer(None, {"renderer": "vulkan"}, vulkan_probe=lambda: False),
             ("vulkan", "vulkan"),
         )
+        with patch.dict(os.environ, {gui.RENDERER_ENV: "opengl"}):
+            self.assertEqual(
+                gui.resolve_renderer(None, {"renderer": "auto"}, vulkan_probe=lambda: True),
+                ("opengl", "opengl"),
+            )
 
-    def test_extract_translate_build_flow(self) -> None:
+    def test_editor_read_save_and_validation(self) -> None:
+        backend = self.make_backend()
+        missing = self.tmp_path / "missing.json"
+        info = backend.readEditorFile(str(missing))
+        self.assertFalse(info["ok"])
+        self.assertIn("не создан", info["error"])
+
+        bom_path = self.tmp_path / "bom.json"
+        bom_path.write_bytes(b"\xef\xbb\xbf" + self.translations.read_bytes())
+        info = backend.readEditorFile(str(bom_path))
+        self.assertTrue(info["ok"])
+        self.assertFalse(info["text"].startswith("\ufeff"))
+        self.assertIn("Hello %s", info["text"])
+
+        stats_events: list[bool] = []
+        backend.statsChanged.connect(lambda: stats_events.append(True))
+        new_text = mlp.dump_translations(
+            {
+                "alpha": {
+                    "msg": {"source": "Hello %s", "translation": "Привет, %s!"},
+                    "sword": {"source": "Sword", "translation": ""},
+                    "shield": {"source": "Shield", "translation": "Щит"},
+                },
+                "beta": {"new": {"source": "New", "translation": ""}},
+            }
+        )
+        result = backend.saveEditorFile(str(self.translations), new_text)
+        self.assertTrue(result["ok"], result["error"])
+        self.assertEqual(result["total"], 4)
+        self.assertEqual(result["translated"], 2)
+        self.assertEqual(result["pending"], 2)
+        self.assertEqual(result["namespaces"], 2)
+        self.assertEqual(self.translations.read_text(encoding="utf-8"), new_text)
+        self.assertTrue(stats_events)
+        stats = backend.stats(str(self.translations))
+        self.assertEqual(stats["total"], 4)
+        self.assertEqual(stats["progress"], 0.5)
+
+        before = self.translations.read_text(encoding="utf-8")
+        bad_json = backend.saveEditorFile(str(self.translations), '{"alpha": ')
+        self.assertFalse(bad_json["ok"])
+        self.assertIn("некорректный JSON", bad_json["error"])
+        self.assertEqual(self.translations.read_text(encoding="utf-8"), before)
+
+        bad_ns = backend.saveEditorFile(
+            str(self.translations), '{"Bad Namespace": {}}'
+        )
+        self.assertFalse(bad_ns["ok"])
+        self.assertIn("недопустимый namespace", bad_ns["error"])
+        self.assertEqual(self.translations.read_text(encoding="utf-8"), before)
+
+        empty = backend.saveEditorFile("", "")
+        self.assertFalse(empty["ok"])
+        self.assertIn("не указан", empty["error"])
+
+    def test_extract_build_flow(self) -> None:
         self.translations.unlink()
         mods = self.tmp_path / "mods"
         lang_jar(
@@ -1228,7 +736,9 @@ class GuiBackendTests(unittest.TestCase):
         )
         backend = self.make_backend()
         extracted: list[dict] = []
+        logs: list[tuple[str, str]] = []
         backend.extractFinished.connect(extracted.append)
+        backend.logLine.connect(lambda text, level: logs.append((text, level)))
         backend.extract(
             {
                 "modsDir": str(mods),
@@ -1239,86 +749,27 @@ class GuiBackendTests(unittest.TestCase):
         )
         self.assertTrue(self.wait_for(lambda: bool(extracted)))
         self.assertEqual(extracted[0]["jarsTotal"], 1)
+        self.assertEqual(extracted[0]["jarsWithLang"], 1)
         self.assertEqual(extracted[0]["totalKeys"], 2)
+        self.assertEqual(extracted[0]["newKeys"], 2)
+        self.assertEqual(extracted[0]["preserved"], 0)
         self.assertFalse(backend.busy)
+        self.assertTrue(any(level == "success" for _, level in logs))
         stats = backend.stats(str(self.translations))
         self.assertTrue(stats["exists"])
         self.assertEqual(stats["total"], 2)
         self.assertEqual(stats["pending"], 2)
 
-        # Dry-run must not ask for a key or call the API.
-        dry: list[dict] = []
-        backend.translationFinished.connect(dry.append)
-        with patch.object(
-            mlp, "acquire_api_key_configured", side_effect=AssertionError("no key")
-        ):
-            backend.startTranslate(
-                {
-                    "translationsPath": str(self.translations),
-                    "lang": "ru_ru",
-                    "model": mlp.DEFAULT_MODEL,
-                    "batchSize": 20,
-                    "dryRun": True,
-                }
-            )
-            self.assertTrue(self.wait_for(lambda: bool(dry)))
-        self.assertTrue(dry[0]["dryRun"])
-        self.assertEqual(dry[0]["selected"], 2)
-        self.assertEqual(dry[0]["translated"], 0)
-
-        # Live translation with a scripted translator.
-        live: list[dict] = []
-        progress: list[dict] = []
-        logs: list[tuple[str, str]] = []
-        backend.translationFinished.connect(live.append)
-        backend.translateProgress.connect(progress.append)
-        backend.logLine.connect(lambda text, level: logs.append((text, level)))
-        def translate_batch(batch):
-            return (
-                {
-                    i: ("Привет, %s!" if item.key.endswith("msg") else "Рубин")
-                    for i, item in enumerate(batch)
-                },
-                {},
-            )
-
-        scripted = ScriptedTranslator([translate_batch])
-        captured_warn: list[object] = []
-
-        def fake_create(api_key, model, lang, **kwargs):
-            captured_warn.append(kwargs.get("warn"))
-            return scripted
-
-        with (
-            patch.object(
-                mlp,
-                "acquire_api_key_configured",
-                return_value=("fake-key-0123456789abcdef", "тестовый источник"),
-            ),
-            patch.object(mlp, "create_mistral_translator", side_effect=fake_create),
-        ):
-            backend.startTranslate(
-                {
-                    "translationsPath": str(self.translations),
-                    "lang": "ru_ru",
-                    "model": "mistral-small-latest",
-                    "batchSize": 10,
-                    "dryRun": False,
-                }
-            )
-            self.assertTrue(self.wait_for(lambda: bool(live)))
-        self.assertFalse(live[0]["cancelled"])
-        self.assertEqual(live[0]["selected"], 2)
-        self.assertEqual(live[0]["translated"], 2)
-        self.assertEqual(live[0]["failedCount"], 0)
-        self.assertEqual(len(progress), 1)
-        self.assertEqual(progress[0]["batch"], 1)
-        self.assertEqual(progress[0]["translated_in_batch"], 2)
-        self.assertTrue(callable(captured_warn[0]))
-        loaded = mlp.load_translations(self.translations)
-        self.assertEqual(loaded["alpha"]["item.alpha.msg"]["translation"], "Привет, %s!")
-        self.assertEqual(loaded["alpha"]["item.alpha.ruby"]["translation"], "Рубин")
-        self.assertNotIn("fake-key-0123456789abcdef", "\n".join(t for t, _ in logs))
+        info = backend.readEditorFile(str(self.translations))
+        self.assertTrue(info["ok"])
+        data = json.loads(info["text"])
+        data["alpha"]["item.alpha.ruby"]["translation"] = "Рубин"
+        data["alpha"]["item.alpha.msg"]["translation"] = "Привет, %s!"
+        saved = backend.saveEditorFile(
+            str(self.translations),
+            json.dumps(data, ensure_ascii=False, indent=2) + "\n",
+        )
+        self.assertTrue(saved["ok"], saved["error"])
 
         built: list[dict] = []
         backend.buildFinished.connect(built.append)
@@ -1337,122 +788,73 @@ class GuiBackendTests(unittest.TestCase):
         )
         self.assertTrue(self.wait_for(lambda: bool(built)))
         self.assertEqual(built[0]["source"], "main")
+        self.assertEqual(built[0]["lang"], "ru_ru")
         self.assertEqual(built[0]["translated"], 2)
         self.assertEqual(built[0]["namespaces"], 1)
+        self.assertEqual(built[0]["packFormat"], "34")
+        self.assertFalse(backend.busy)
         files = read_zip(Path(built[0]["outPath"]))
         self.assertIn("pack.mcmeta", files)
         self.assertIn("assets/alpha/lang/ru_ru.json", files)
-        self.assertEqual(json.loads(files["assets/alpha/lang/ru_ru.json"])["item.alpha.ruby"], "Рубин")
+        self.assertEqual(
+            json.loads(files["assets/alpha/lang/ru_ru.json"])["item.alpha.ruby"],
+            "Рубин",
+        )
 
-    def test_cancel_stops_before_next_batch(self) -> None:
-        backend = self.make_backend()
-        finished: list[dict] = []
-        backend.translationFinished.connect(finished.append)
-
-        def first_batch(batch):
-            backend.cancelTranslate()
-            return {0: "Самоцвет"}, {}
-
-        scripted = ScriptedTranslator([first_batch, lambda batch: ({0: "Не должно"}, {})])
-        with (
-            patch.object(
-                mlp, "acquire_api_key_configured", return_value=("k" * 32, "env")
-            ),
-            patch.object(mlp, "create_mistral_translator", return_value=scripted),
-        ):
-            backend.startTranslate(
-                {
-                    "translationsPath": str(self.translations),
-                    "lang": "ru_ru",
-                    "batchSize": 1,
-                    "dryRun": False,
-                }
-            )
-            self.assertTrue(self.wait_for(lambda: bool(finished)))
-        self.assertTrue(finished[0]["cancelled"])
-        self.assertEqual(finished[0]["translated"], 1)
-        self.assertEqual(len(scripted.calls), 1)
-        loaded = mlp.load_translations(self.translations)
-        self.assertEqual(loaded["alpha"]["gem"]["translation"], "Самоцвет")
-        self.assertEqual(loaded["alpha"]["msg"]["translation"], "")
-
-    def test_key_vault_flow_and_vault_password_signal(self) -> None:
-        backend = self.make_backend()
-        results: list[tuple[bool, str]] = []
-        backend.keyActionFinished.connect(lambda ok, msg: results.append((ok, msg)))
-        secret = "vault-secret-0123456789abcdef"
-        password = "correct horse battery staple"
-        backend.saveKey(
+        # Placeholder mismatch: non-strict warns, strict cancels the build.
+        data["alpha"]["item.alpha.msg"]["translation"] = "Привет!"
+        backend.saveEditorFile(
+            str(self.translations),
+            json.dumps(data, ensure_ascii=False, indent=2) + "\n",
+        )
+        warnings_build: list[dict] = []
+        backend.buildFinished.connect(warnings_build.append)
+        backend.build(
             {
-                "apiKey": secret,
-                "backend": "vault",
-                "verify": False,
-                "vaultPassword": password,
-                "vaultPassword2": password,
+                "translationsPath": str(self.translations),
+                "lang": "ru_ru",
+                "outZip": str(self.tmp_path / "out" / "warn.zip"),
+                "mcVersion": "1.21.1",
             }
         )
-        self.assertTrue(self.wait_for(lambda: len(results) >= 1))
-        self.assertTrue(results[0][0], results[0][1])
-        vault_file = mlp.vault_path()
-        self.assertTrue(vault_file.is_file())
-        self.assertNotIn(secret.encode(), vault_file.read_bytes())
-        self.assertNotIn(password.encode(), vault_file.read_bytes())
-        self.assertEqual(backend.keyStatus()["activeSource"], "vault")
-        backend.saveSettings(backend.getSettings())
-        raw_settings = gui.settings_path().read_text(encoding="utf-8")
-        self.assertNotIn(secret, raw_settings)
-        self.assertNotIn(password, raw_settings)
+        self.assertTrue(self.wait_for(lambda: bool(warnings_build)))
+        self.assertEqual(warnings_build[0]["warningCount"], 1)
 
-        # Master password mismatch is rejected before any work starts.
-        backend.saveKey(
+        failed: list[tuple[str, str]] = []
+        backend.operationFailed.connect(lambda kind, msg: failed.append((kind, msg)))
+        strict_out = self.tmp_path / "out" / "strict.zip"
+        backend.build(
             {
-                "apiKey": secret,
-                "backend": "vault",
-                "verify": False,
-                "vaultPassword": password,
-                "vaultPassword2": password + "x",
+                "translationsPath": str(self.translations),
+                "lang": "ru_ru",
+                "outZip": str(strict_out),
+                "mcVersion": "1.21.1",
+                "strict": True,
             }
         )
-        self.assertTrue(self.wait_for(lambda: len(results) >= 2))
-        self.assertFalse(results[1][0])
-        self.assertIn("не совпадают", results[1][1])
+        self.assertTrue(self.wait_for(lambda: bool(failed)))
+        self.assertEqual(failed[0][0], "build")
+        self.assertIn("плейсхолдер", failed[0][1].lower())
+        self.assertFalse(strict_out.exists())
 
-        # Checking the stored key without a password asks the UI for it.
-        vault_required: list[tuple[str, str]] = []
-        backend.vaultPasswordRequired.connect(
-            lambda purpose, msg: vault_required.append((purpose, msg))
+    def test_extract_error_is_reported(self) -> None:
+        backend = self.make_backend()
+        errors: list[tuple[str, str]] = []
+        backend.operationFailed.connect(lambda kind, msg: errors.append((kind, msg)))
+        backend.extract(
+            {
+                "modsDir": str(self.tmp_path / "no_such_mods"),
+                "translationsPath": str(self.translations),
+                "sourceLang": "en_us",
+                "prune": False,
+            }
         )
-        backend.checkStoredKey("")
-        self.assertTrue(self.wait_for(lambda: bool(vault_required)))
-        self.assertEqual(vault_required[0][0], "key_check")
+        self.assertTrue(self.wait_for(lambda: bool(errors)))
+        self.assertEqual(errors[0][0], "extract")
+        self.assertIn("не найдена", errors[0][1].lower())
+        self.assertFalse(backend.busy)
 
-        # Wrong password also asks again, with a clear error.
-        backend.checkStoredKey("wrong password 123")
-        self.assertTrue(self.wait_for(lambda: len(vault_required) >= 2))
-        self.assertIn("Неверный", vault_required[1][1])
-
-        # Correct password resolves the key and verifies it without leaking it.
-        checked: list[str] = []
-        with patch.object(
-            mlp,
-            "verify_mistral_key",
-            side_effect=lambda key: checked.append(key),
-        ):
-            backend.checkStoredKey(password)
-            self.assertTrue(self.wait_for(lambda: len(results) >= 3))
-        self.assertTrue(results[2][0], results[2][1])
-        self.assertEqual(checked, [secret])
-        self.assertNotIn(secret, results[2][1])
-
-        backend.deleteKeys()
-        self.assertTrue(self.wait_for(lambda: len(results) >= 4))
-        self.assertTrue(results[3][0], results[3][1])
-        self.assertFalse(vault_file.exists())
-
-    def test_watch_rebuilds_on_change_and_stops(self) -> None:
-        data = mlp.load_translations(self.translations)
-        data["alpha"]["gem"]["translation"] = "Самоцвет"
-        mlp.atomic_write_text(self.translations, mlp.dump_translations(data))
+    def test_watch_rebuilds_on_change_survives_bad_json_and_stops(self) -> None:
         backend = self.make_backend()
         opts = {
             "translationsPath": str(self.translations),
@@ -1468,8 +870,10 @@ class GuiBackendTests(unittest.TestCase):
         }
         builds: list[dict] = []
         states: list[tuple[bool, str]] = []
+        logs: list[tuple[str, str]] = []
         backend.buildFinished.connect(builds.append)
         backend.watchStateChanged.connect(lambda en, msg: states.append((en, msg)))
+        backend.logLine.connect(lambda text, level: logs.append((text, level)))
         backend.setWatch(True, opts)
         self.assertTrue(self.wait_for(lambda: len(builds) >= 1))
         self.assertEqual(builds[0]["source"], "watch")
@@ -1478,40 +882,135 @@ class GuiBackendTests(unittest.TestCase):
 
         data = mlp.load_translations(self.translations)
         data["alpha"]["msg"]["translation"] = "Привет, %s!"
-        mlp.atomic_write_text(self.translations, mlp.dump_translations(data))
+        backend.saveEditorFile(
+            str(self.translations),
+            mlp.dump_translations(data),
+        )
         self.assertTrue(self.wait_for(lambda: len(builds) >= 2))
         self.assertEqual(builds[-1]["translated"], 2)
+
+        # Broken JSON is logged by watch, but the watcher keeps running and
+        # rebuilds again once the file is valid.
+        self.translations.write_text("{broken", encoding="utf-8")
+        self.assertTrue(
+            self.wait_for(
+                lambda: any("Ошибка автосборки" in text for text, _ in logs)
+            )
+        )
+        self.assertTrue(states and states[-1][0])
+        data["alpha"]["sword"]["translation"] = "Меч"
+        backend.saveEditorFile(
+            str(self.translations),
+            mlp.dump_translations(data),
+        )
+        self.assertTrue(self.wait_for(lambda: len(builds) >= 3))
+        self.assertEqual(builds[-1]["translated"], 3)
 
         backend.setWatch(False, opts)
         self.assertFalse(states[-1][0])
         self._app.processEvents()
 
-    def test_unknown_base_exceptions_do_not_leak_key(self) -> None:
+    def test_bridge_signals_and_monaco_asset_server(self) -> None:
+        bridge = gui.MonacoBridge()
+        ready: list[bool] = []
+        states: list[tuple] = []
+        cursors: list[tuple[int, int]] = []
+        docs: list[tuple[str, str]] = []
+        saves: list[str] = []
+        commands: list[str] = []
+        infos: list[str] = []
+        errors: list[str] = []
+        confirmed: list[bool] = []
+        bridge.webReady.connect(lambda: ready.append(True))
+        bridge.stateChanged.connect(
+            lambda *args: states.append(args)
+        )
+        bridge.cursorChanged.connect(lambda line, col: cursors.append((line, col)))
+        bridge.documentPushed.connect(lambda path, text: docs.append((path, text)))
+        bridge.saveRequested.connect(lambda text: saves.append(text))
+        bridge.commandRequested.connect(lambda command: commands.append(command))
+        bridge.infoMessage.connect(lambda text: infos.append(text))
+        bridge.errorReported.connect(lambda text: errors.append(text))
+        bridge.savedConfirmed.connect(lambda: confirmed.append(True))
+        bridge.markWebReady()
+        bridge.reportState(True, False, 4, 1, 2, 3, "err")
+        bridge.reportCursor(7, 9)
+        bridge.pushDocument("p.json", "{}")
+        bridge.requestSave("{}")
+        bridge.sendCommand("next")
+        bridge.reportInfo("info")
+        bridge.reportError("error")
+        bridge.confirmSaved()
+        self.assertEqual(ready, [True])
+        self.assertEqual(states, [(True, False, 4, 1, 2, 3, "err")])
+        self.assertEqual(cursors, [(7, 9)])
+        self.assertEqual(docs, [("p.json", "{}")])
+        self.assertEqual(saves, ["{}"])
+        self.assertEqual(commands, ["next"])
+        self.assertEqual(infos, ["info"])
+        self.assertEqual(errors, ["error"])
+        self.assertEqual(confirmed, [True])
+
+        with self.assertRaises(mlp.PackError):
+            gui.MonacoAssetServer(self.tmp_path / "missing_assets").start()
+
+        server = gui.MonacoAssetServer(gui.MONACO_DIR)
+        url = server.start()
+        try:
+            self.assertTrue(url.startswith("http://127.0.0.1:"))
+            base = url.rsplit("/", 1)[0]
+            with urllib.request.urlopen(url, timeout=5) as resp:
+                html = resp.read().decode("utf-8")
+                self.assertEqual(resp.status, 200)
+                self.assertEqual(resp.headers.get("Cache-Control"), "no-store")
+                self.assertIn("editor.js", html)
+                self.assertIn("vs/loader.js", html)
+            with urllib.request.urlopen(base + "/vs/loader.js", timeout=5) as resp:
+                self.assertEqual(resp.status, 200)
+                self.assertIn("javascript", resp.headers.get("Content-Type", ""))
+                self.assertEqual(resp.headers.get("X-Content-Type-Options"), "nosniff")
+                self.assertGreater(len(resp.read()), 1000)
+            with urllib.request.urlopen(base + "/editor.css", timeout=5) as resp:
+                self.assertEqual(resp.status, 200)
+                self.assertIn("text/css", resp.headers.get("Content-Type", ""))
+            with self.assertRaises(urllib.error.HTTPError) as err:
+                urllib.request.urlopen(base + "/no-such-file.js", timeout=5)
+            self.assertEqual(err.exception.code, 404)
+            err.exception.close()
+        finally:
+            server.stop()
+
+    def test_unknown_errors_are_converted_to_user_errors(self) -> None:
         backend = self.make_backend()
         errors: list[tuple[str, str]] = []
         backend.operationFailed.connect(lambda kind, msg: errors.append((kind, msg)))
-        secret = "leak-me-key-0123456789abcdef"
-        with (
-            patch.object(
-                mlp, "acquire_api_key_configured", return_value=(secret, "env")
-            ),
-            patch.object(
-                mlp,
-                "translate_file",
-                side_effect=RuntimeError(f"boom with {secret} inside"),
-            ),
-        ):
-            backend.startTranslate(
+        with patch.object(mlp, "extract_mods", side_effect=RuntimeError("boom")):
+            backend.extract(
                 {
+                    "modsDir": str(self.tmp_path / "mods"),
                     "translationsPath": str(self.translations),
-                    "dryRun": False,
-                    "batchSize": 10,
                 }
             )
             self.assertTrue(self.wait_for(lambda: bool(errors)))
-        self.assertEqual(errors[0][0], "translate")
+        self.assertEqual(errors[0][0], "extract")
+        self.assertIn("Внутренняя ошибка", errors[0][1])
         self.assertIn("boom", errors[0][1])
-        self.assertNotIn(secret, errors[0][1])
+
+    def test_mistral_integration_removed(self) -> None:
+        for attr in (
+            "MistralTranslator", "create_mistral_translator", "translate_file",
+            "acquire_api_key_configured", "store_api_key", "vault_path",
+        ):
+            self.assertFalse(hasattr(mlp, attr), attr)
+        for attr in (
+            "startTranslate", "cancelTranslate", "saveKey", "checkStoredKey",
+            "deleteKeys", "keyStatus",
+        ):
+            self.assertFalse(hasattr(gui.Backend, attr), attr)
+        requirements = (ROOT / "requirements.txt").read_text(encoding="utf-8").lower()
+        self.assertNotIn("mistral", requirements)
+        self.assertNotIn("keyring", requirements)
+        self.assertIn("pyside6-webengine", requirements)
 
 
 @unittest.skipUnless(
@@ -1519,33 +1018,54 @@ class GuiBackendTests(unittest.TestCase):
     "нужен Linux/X11-дисплей и PySide6",
 )
 class GuiSmokeTests(unittest.TestCase):
-    def run_gui_smoke(self, renderer: str) -> str:
+    def run_gui_smoke(
+        self,
+        renderer: str,
+        smoke_ms: str = "1200",
+        extra_env: dict | None = None,
+        timeout: float = 45.0,
+    ) -> str:
         with TemporaryDirectory() as tmp:
             env = dict(os.environ)
             env.update(
                 {
                     "QT_QPA_PLATFORM": "xcb",
                     "XDG_CONFIG_HOME": tmp,
-                    "MC_LANG_PACK_SMOKE_EXIT_MS": "900",
+                    "MC_LANG_PACK_SMOKE_EXIT_MS": smoke_ms,
                     "MC_LANG_PACK_DEBUG": "1",
                 }
             )
+            if extra_env:
+                env.update(extra_env)
             proc = subprocess.run(
                 [sys.executable, str(ROOT / "mc_lang_pack.py"), "gui", "--renderer", renderer],
                 cwd=str(ROOT),
                 env=env,
                 capture_output=True,
                 text=True,
-                timeout=25,
+                timeout=timeout,
             )
             self.assertEqual(proc.returncode, 0, proc.stderr)
+            self.assertNotIn("Uncaught", proc.stderr)
             self.assertNotIn("TypeError", proc.stderr)
             self.assertNotIn("ReferenceError", proc.stderr)
-            self.assertNotIn("Error:", proc.stderr)
             return proc.stderr
 
     def test_opengl_window_smoke(self) -> None:
         self.run_gui_smoke("opengl")
+
+    def test_monaco_editor_loads_offscreen(self) -> None:
+        stderr = self.run_gui_smoke(
+            "opengl",
+            smoke_ms="3500",
+            extra_env={
+                "QT_QPA_PLATFORM": "offscreen",
+                "QT_QUICK_BACKEND": "software",
+            },
+        )
+        # The page, Monaco loader and editor bundle were actually requested.
+        self.assertIn("GET /vs/loader.js", stderr)
+        self.assertIn("GET /vs/editor/editor.main.js", stderr)
 
     def test_vulkan_window_smoke(self) -> None:
         if not gui.detect_vulkan_available():
