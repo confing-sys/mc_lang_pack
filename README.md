@@ -15,14 +15,14 @@ Python 3.10+. Для графического окна нужны зависим
 
 ## Готовые сборки (GitHub Releases)
 
-В разделе [Releases](https://github.com/confing-sys/mc_lang_pack/releases) для версии **2.0.0** опубликованы:
+В разделе [Releases](https://github.com/confing-sys/mc_lang_pack/releases) для версии **2.0.1** опубликованы:
 
 | Файл | Платформа | Что это |
 |---|---|---|
-| `mc_lang_pack-2.0.0-windows-x64-setup.exe` | Windows 10/11 x64 | Установщик: ярлыки в меню «Пуск» и на рабочем столе, удаление через «Приложения» |
-| `mc_lang_pack-2.0.0-windows-x64-portable.zip` | Windows 10/11 x64 | Портативная версия: распаковать и запустить `mc-lang-pack.exe` |
-| `mc_lang_pack-2.0.0-linux-x86_64.AppImage` | Linux x86_64 | Один исполняемый файл, ничего не устанавливает |
-| `mc_lang_pack-2.0.0-linux-x64-portable.tar.gz` | Linux x86_64 | Портативная папка: распаковать и запустить `./mc-lang-pack` |
+| `mc_lang_pack-2.0.1-windows-x64-setup.exe` | Windows 10/11 x64 | Установщик: ярлыки в меню «Пуск» и на рабочем столе, удаление через «Приложения» |
+| `mc_lang_pack-2.0.1-windows-x64-portable.zip` | Windows 10/11 x64 | Портативная версия: распаковать и запустить `mc-lang-pack.exe` |
+| `mc_lang_pack-2.0.1-linux-x86_64.AppImage` | Linux x86_64 | Один исполняемый файл, ничего не устанавливает |
+| `mc_lang_pack-2.0.1-linux-x64-portable.tar.gz` | Linux x86_64 | Портативная папка: распаковать и запустить `./mc-lang-pack` |
 
 Все сборки самодостаточны: Python, Qt и Monaco Editor уже внутри, отдельно ставить их не нужно. В релизе также лежит `SHA256SUMS`.
 
@@ -30,22 +30,22 @@ Python 3.10+. Для графического окна нужны зависим
 
 ```bash
 # AppImage
-chmod +x mc_lang_pack-2.0.0-linux-x86_64.AppImage
-./mc_lang_pack-2.0.0-linux-x86_64.AppImage
+chmod +x mc_lang_pack-2.0.1-linux-x86_64.AppImage
+./mc_lang_pack-2.0.1-linux-x86_64.AppImage
 
 # если в системе нет FUSE — распаковать во временную папку и запустить:
-./mc_lang_pack-2.0.0-linux-x86_64.AppImage --appimage-extract-and-run
+./mc_lang_pack-2.0.1-linux-x86_64.AppImage --appimage-extract-and-run
 
 # портативная версия
-tar -xzf mc_lang_pack-2.0.0-linux-x64-portable.tar.gz
-./mc_lang_pack-2.0.0-linux-x64/mc-lang-pack
+tar -xzf mc_lang_pack-2.0.1-linux-x64-portable.tar.gz
+./mc_lang_pack-2.0.1-linux-x64/mc-lang-pack
 ```
 
 Для AppImage нужны системные библиотеки OpenGL/Mesa или драйвер Vulkan и X11/Wayland (стандартно для любого Qt-приложения). Внутри работает Qt WebEngine (Chromium), поэтому сборка занимает больше места, чем раньше. Для интеграции AppImage в меню можно использовать AppImageLauncher или `appimaged`.
 
 ### Windows
 
-- **Установщик**: запустить `mc_lang_pack-2.0.0-windows-x64-setup.exe`, следовать шагам мастера. По умолчанию установка идёт в папку пользователя (`%LOCALAPPDATA%\Programs\mc_lang_pack`) и не требует прав администратора.
+- **Установщик**: запустить `mc_lang_pack-2.0.1-windows-x64-setup.exe`, следовать шагам мастера. По умолчанию установка идёт в папку пользователя (`%LOCALAPPDATA%\Programs\mc_lang_pack`) и не требует прав администратора.
 - **Портативная версия**: распаковать zip в любую папку и запустить `mc-lang-pack.exe`. Настройки хранятся в `%APPDATA%\mc_lang_pack\`.
 
 Приложение в Windows-сборке собрано без консольного окна. При первом запуске Windows SmartScreen может показать предупреждение, потому что установщик не подписан сертификатом — выбери «Подробнее» → «Выполнить в любом случае».

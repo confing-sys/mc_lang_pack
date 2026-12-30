@@ -23,7 +23,7 @@ from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any, Callable, Iterable
 
-APP_VERSION = "2.0.0"
+APP_VERSION = "2.0.1"
 
 DEFAULT_SOURCE = "en_us"
 DEFAULT_TARGET_LANG = "ru_ru"

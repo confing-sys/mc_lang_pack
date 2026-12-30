@@ -532,7 +532,7 @@ class TranslationParsingTests(unittest.TestCase):
         with redirect_stdout(out), self.assertRaises(SystemExit) as ctx:
             mlp.main(["--version"])
         self.assertEqual(ctx.exception.code, 0)
-        self.assertIn("2.0.0", out.getvalue())
+        self.assertIn("2.0.1", out.getvalue())
         with redirect_stdout(help_out), self.assertRaises(SystemExit):
             mlp.main(["--help"])
         text = help_out.getvalue()
