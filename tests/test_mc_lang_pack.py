@@ -168,6 +168,115 @@ class ExtractTests(unittest.TestCase):
             self.assertEqual(set(data), {"alpha"})
             self.assertEqual(data["alpha"]["item.alpha.ruby"]["translation"], "Рубин")
 
+    def test_extract_skips_keys_already_translated_in_jar(self) -> None:
+        with TemporaryDirectory() as tmp:
+            tmp_path = Path(tmp)
+            mods = tmp_path / "mods"
+            out = tmp_path / "translations.json"
+            make_jar(
+                mods / "mod.jar",
+                {
+                    "assets/mod/lang/en_us.json": json.dumps(
+                        {
+                            "k.official": "Official",
+                            "k.keep": "Keep",
+                            "k.emptyru": "Empty ru",
+                            "k.missing": "Missing",
+                        }
+                    ),
+                    "assets/mod/lang/ru_ru.json": json.dumps(
+                        {
+                            "k.official": "Официальный",
+                            "k.keep": "Официальный Keep",
+                            "k.emptyru": "   ",
+                        },
+                        ensure_ascii=False,
+                    ),
+                },
+            )
+            out.write_text(
+                mlp.dump_translations(
+                    {
+                        "mod": {
+                            "k.official": {"source": "Old official", "translation": ""},
+                            "k.keep": {"source": "Keep", "translation": "Мой перевод"},
+                            "k.missing": {"source": "Old missing", "translation": "Мой старый"},
+                        }
+                    }
+                ),
+                encoding="utf-8",
+            )
+
+            stats, _ = mlp.extract_mods(
+                mods, out, ["en_us"], target_lang="ru_ru", skip_translated=True
+            )
+            self.assertEqual(stats.skipped_translated, 2)
+            self.assertEqual(stats.removed_translated, 1)
+            self.assertEqual(stats.kept_translated, 1)
+            self.assertEqual(stats.total_keys, 2)
+            self.assertEqual(stats.new_keys, 1)
+            data = json.loads(out.read_text(encoding="utf-8"))
+            self.assertEqual(set(data["mod"]), {"k.emptyru", "k.keep", "k.missing"})
+            self.assertNotIn("k.official", data["mod"])
+            self.assertEqual(data["mod"]["k.emptyru"]["translation"], "")
+            self.assertEqual(data["mod"]["k.keep"]["translation"], "Мой перевод")
+            self.assertEqual(data["mod"]["k.missing"]["translation"], "Мой старый")
+
+            # --prune also drops the user's own translation when the jar now
+            # ships an official one, and --include-translated extracts everything.
+            stats, _ = mlp.extract_mods(
+                mods,
+                out,
+                ["en_us"],
+                prune=True,
+                target_lang="ru_ru",
+                skip_translated=True,
+            )
+            self.assertEqual(stats.removed_translated, 1)
+            data = json.loads(out.read_text(encoding="utf-8"))
+            self.assertEqual(set(data["mod"]), {"k.emptyru", "k.missing"})
+
+            stdout = io.StringIO()
+            with redirect_stdout(stdout), redirect_stderr(io.StringIO()):
+                rc = mlp.main(
+                    [
+                        "extract",
+                        "--mods",
+                        str(mods),
+                        "--out",
+                        str(out),
+                        "--include-translated",
+                    ]
+                )
+            self.assertEqual(rc, 0)
+            data = json.loads(out.read_text(encoding="utf-8"))
+            self.assertEqual(
+                set(data["mod"]),
+                {"k.official", "k.keep", "k.emptyru", "k.missing"},
+            )
+            self.assertEqual(data["mod"]["k.official"]["translation"], "")
+
+            # Another target language has no existing translations in the jar.
+            out2 = tmp_path / "uk.json"
+            stats, _ = mlp.extract_mods(
+                mods, out2, ["en_us"], target_lang="uk_ua", skip_translated=True
+            )
+            self.assertEqual(stats.skipped_translated, 0)
+            self.assertEqual(stats.total_keys, 4)
+
+            # Source == target: skipping would drop every string, so it is disabled.
+            out3 = tmp_path / "en.json"
+            stats, _ = mlp.extract_mods(
+                mods, out3, ["en_us"], target_lang="en_us", skip_translated=True
+            )
+            self.assertEqual(stats.skipped_translated, 0)
+            self.assertEqual(stats.total_keys, 4)
+
+            with self.assertRaises(mlp.PackError):
+                mlp.extract_mods(
+                    mods, out3, ["en_us"], target_lang="../bad", skip_translated=True
+                )
+
     def test_source_priority_and_en_en_flag(self) -> None:
         with TemporaryDirectory() as tmp:
             tmp_path = Path(tmp)
@@ -532,7 +641,7 @@ class TranslationParsingTests(unittest.TestCase):
         with redirect_stdout(out), self.assertRaises(SystemExit) as ctx:
             mlp.main(["--version"])
         self.assertEqual(ctx.exception.code, 0)
-        self.assertIn("2.0.1", out.getvalue())
+        self.assertIn("2.0.2", out.getvalue())
         with redirect_stdout(help_out), self.assertRaises(SystemExit):
             mlp.main(["--help"])
         text = help_out.getvalue()
@@ -665,6 +774,7 @@ class GuiBackendTests(unittest.TestCase):
         self.assertEqual(cleaned["sourceLang"], mlp.DEFAULT_SOURCE)
         self.assertEqual(cleaned["packName"], mlp.DEFAULT_PACK_NAME)
         self.assertFalse(cleaned["strict"])
+        self.assertTrue(cleaned["skipTranslated"])
 
         saved = gui.save_settings(
             {"modsDir": str(self.tmp_path / "mods"), "apiKey": "secret-value"}
@@ -753,6 +863,69 @@ class GuiBackendTests(unittest.TestCase):
         empty = backend.saveEditorFile("", "")
         self.assertFalse(empty["ok"])
         self.assertIn("не указан", empty["error"])
+
+    def test_extract_skips_translated_via_gui_backend(self) -> None:
+        self.translations.unlink()
+        mods = self.tmp_path / "mods"
+        make_jar(
+            mods / "alpha.jar",
+            {
+                "assets/alpha/lang/en_us.json": json.dumps(
+                    {
+                        "item.alpha.ruby": "Ruby",
+                        "item.alpha.official": "Official",
+                        "item.alpha.blank": "Blank",
+                    }
+                ),
+                "assets/alpha/lang/ru_ru.json": json.dumps(
+                    {"item.alpha.official": "Официальный"}, ensure_ascii=False
+                ),
+            },
+        )
+        backend = self.make_backend()
+        extracted: list[dict] = []
+        logs: list[tuple[str, str]] = []
+        backend.extractFinished.connect(extracted.append)
+        backend.logLine.connect(lambda text, level: logs.append((text, level)))
+        backend.extract(
+            {
+                "modsDir": str(mods),
+                "translationsPath": str(self.translations),
+                "sourceLang": "en_us",
+                "prune": False,
+                "targetLang": "ru_ru",
+                "skipTranslated": True,
+            }
+        )
+        self.assertTrue(self.wait_for(lambda: bool(extracted)))
+        result = extracted[0]
+        self.assertEqual(result["totalKeys"], 2)
+        self.assertEqual(result["skippedTranslated"], 1)
+        self.assertEqual(result["targetLang"], "ru_ru")
+        data = json.loads(self.translations.read_text(encoding="utf-8"))
+        self.assertEqual(set(data["alpha"]), {"item.alpha.ruby", "item.alpha.blank"})
+        self.assertTrue(any("Пропущено строк" in text for text, _ in logs))
+
+        # Turning the option off extracts the string already translated in the jar.
+        extracted.clear()
+        backend.extract(
+            {
+                "modsDir": str(mods),
+                "translationsPath": str(self.translations),
+                "sourceLang": "en_us",
+                "prune": False,
+                "targetLang": "ru_ru",
+                "skipTranslated": False,
+            }
+        )
+        self.assertTrue(self.wait_for(lambda: len(extracted) == 1))
+        self.assertEqual(extracted[0]["totalKeys"], 3)
+        self.assertEqual(extracted[0]["skippedTranslated"], 0)
+        data = json.loads(self.translations.read_text(encoding="utf-8"))
+        self.assertEqual(
+            set(data["alpha"]),
+            {"item.alpha.ruby", "item.alpha.blank", "item.alpha.official"},
+        )
 
     def test_extract_build_flow(self) -> None:
         self.translations.unlink()

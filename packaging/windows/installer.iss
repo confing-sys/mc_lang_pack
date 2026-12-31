@@ -1,5 +1,5 @@
 #define MyAppName "mc_lang_pack"
-#define MyAppVersion "2.0.1"
+#define MyAppVersion "2.0.2"
 #define MyAppPublisher "confing-sys"
 #define MyAppURL "https://github.com/confing-sys/mc_lang_pack"
 #define MyAppExeName "mc-lang-pack.exe"
@@ -29,7 +29,7 @@ Compression=lzma2/max
 SolidCompression=yes
 WizardStyle=modern
 DisableWelcomePage=no
-VersionInfoVersion=2.0.1.0
+VersionInfoVersion=2.0.2.0
 VersionInfoProductName={#MyAppName}
 VersionInfoDescription=Minecraft mod translation editor with Monaco (VS Code engine)
 

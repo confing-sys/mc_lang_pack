@@ -25,6 +25,7 @@ ApplicationWindow {
     property string translationsPath: ""
     property string sourceLang: "en_us"
     property bool prune: false
+    property bool skipTranslated: true
     property string lang: "ru_ru"
     property string mcVersion: "1.21.1"
     property string packFormat: ""
@@ -110,6 +111,7 @@ ApplicationWindow {
         root.translationsPath = s.translationsPath || ""
         root.sourceLang = s.sourceLang || "en_us"
         root.prune = !!s.prune
+        root.skipTranslated = s.skipTranslated === undefined ? true : !!s.skipTranslated
         root.lang = s.lang || "ru_ru"
         root.mcVersion = s.mcVersion === undefined ? "1.21.1" : s.mcVersion
         root.packFormat = s.packFormat || ""
@@ -125,6 +127,7 @@ ApplicationWindow {
         translationsField.text = root.translationsPath
         sourceLangField.text = root.sourceLang
         pruneCheck.checked = root.prune
+        skipTranslatedCheck.checked = root.skipTranslated
         langField.text = root.lang
         mcVersionField.text = root.mcVersion
         packFormatField.text = root.packFormat
@@ -142,6 +145,7 @@ ApplicationWindow {
             translationsPath: root.translationsPath,
             sourceLang: root.sourceLang,
             prune: root.prune,
+            skipTranslated: root.skipTranslated,
             lang: root.lang,
             mcVersion: root.mcVersion,
             packFormat: root.packFormat,
@@ -322,7 +326,9 @@ ApplicationWindow {
             modsDir: root.modsDir,
             translationsPath: root.translationsPath,
             sourceLang: root.sourceLang,
-            prune: root.prune
+            prune: root.prune,
+            skipTranslated: root.skipTranslated,
+            targetLang: root.lang
         })
     }
 
@@ -489,6 +495,10 @@ ApplicationWindow {
                 totalKeys: result.totalKeys,
                 newKeys: result.newKeys,
                 preserved: result.preserved,
+                skippedTranslated: result.skippedTranslated,
+                removedTranslated: result.removedTranslated,
+                keptTranslated: result.keptTranslated,
+                targetLang: result.targetLang,
                 obsoleteKept: result.obsoleteKept,
                 removed: result.removed,
                 errors: result.errors,
@@ -499,7 +509,12 @@ ApplicationWindow {
             root.refreshStats()
             root.page = "editor"
             root.loadEditorFromDisk(true, true)
-            root.showToast("Извлечение завершено: строк — " + result.totalKeys + ", новых — " + result.newKeys, "success")
+            root.showToast(
+                "Извлечение завершено: нужно перевести строк — " + result.totalKeys +
+                ", новых — " + result.newKeys +
+                (result.skippedTranslated > 0 ? ", готовых пропущено — " + result.skippedTranslated : ""),
+                "success"
+            )
         }
 
         function onBuildFinished(result) {
@@ -1328,15 +1343,37 @@ ApplicationWindow {
                                 }
                             }
 
+                            RowLayout {
+                                Layout.fillWidth: true
+                                spacing: 10
+                                CheckBoxField {
+                                    id: skipTranslatedCheck
+                                    text: "Пропускать строки, у которых в jar уже есть перевод"
+                                    font.pixelSize: 12
+                                    onToggled: {
+                                        root.skipTranslated = checked
+                                        root.scheduleSave()
+                                    }
+                                }
+                                Text {
+                                    Layout.fillWidth: true
+                                    text: "целевой язык: " + root.lang + " (из раздела «Сборка и watch»)"
+                                    color: Theme.dim
+                                    font.pixelSize: 11
+                                    elide: Text.ElideRight
+                                }
+                            }
+
                             Text {
                                 visible: root.lastExtract.present
                                 Layout.fillWidth: true
                                 text: root.lastExtract.present
                                     ? ("Последнее извлечение: jar — " + root.lastExtract.jarsTotal +
                                        ", с lang — " + root.lastExtract.jarsWithLang +
-                                       ", строк — " + root.lastExtract.totalKeys +
+                                       ", нужно перевести — " + root.lastExtract.totalKeys +
                                        " (новых " + root.lastExtract.newKeys +
-                                       ", сохранено переводов " + root.lastExtract.preserved + ")" +
+                                       ", сохранено переводов " + root.lastExtract.preserved +
+                                       ", готовых пропущено " + (root.lastExtract.skippedTranslated || 0) + ")" +
                                        (root.lastExtract.conflicts > 0 ? " · конфликтов: " + root.lastExtract.conflicts : "") +
                                        (root.lastExtract.errors > 0 ? " · ошибок чтения: " + root.lastExtract.errors : ""))
                                     : ""
@@ -1428,7 +1465,7 @@ ApplicationWindow {
 
                             Text {
                                 Layout.fillWidth: true
-                                text: "• Извлечение читает assets/<namespace>/lang/en_us.json из всех .jar в выбранной папке и складывает строки в mod_translations.json.\n• Повторное извлечение сохраняет уже заполненные поля \"translation\" и добавляет только новые ключи. Устаревшие ключи остаются, если не включена галочка «Удалять устаревшие ключи».\n• Если в редакторе есть несохранённые изменения, перед извлечением они сначала сохраняются на диск.\n• После извлечения файл автоматически откроется в Monaco Editor."
+                                text: "• Извлечение читает assets/<namespace>/lang/en_us.json из всех .jar в выбранной папке и складывает в mod_translations.json только строки, для которых в jar ещё нет перевода на целевой язык (по умолчанию ru_ru).\n• Пропуск готовых строк можно отключить галочкой «Пропускать строки, у которых в jar уже есть перевод».\n• Повторное извлечение сохраняет уже заполненные поля \"translation\" и добавляет только новые ключи. Устаревшие ключи остаются, если не включена галочка «Удалять устаревшие ключи».\n• Если в редакторе есть несохранённые изменения, перед извлечением они сначала сохраняются на диск.\n• После извлечения файл автоматически откроется в Monaco Editor."
                                 color: Theme.muted
                                 font.pixelSize: 12
                                 lineHeight: 1.35

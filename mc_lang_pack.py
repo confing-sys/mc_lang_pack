@@ -23,7 +23,7 @@ from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any, Callable, Iterable
 
-APP_VERSION = "2.0.1"
+APP_VERSION = "2.0.2"
 
 DEFAULT_SOURCE = "en_us"
 DEFAULT_TARGET_LANG = "ru_ru"
@@ -109,6 +109,9 @@ class ExtractStats:
     obsolete_kept: int = 0
     removed: int = 0
     skipped_values: int = 0
+    skipped_translated: int = 0
+    removed_translated: int = 0
+    kept_translated: int = 0
     errors: int = 0
     conflicts: list[str] = field(default_factory=list)
 
@@ -344,6 +347,8 @@ def extract_mods(
     sources: Iterable[str],
     prune: bool = False,
     warn: Callable[[str], None] | None = None,
+    target_lang: str | None = DEFAULT_TARGET_LANG,
+    skip_translated: bool = True,
 ) -> tuple[ExtractStats, list[tuple[str, str, str, str]]]:
     warn_cb = warn or (lambda msg: _eprint(msg))
     mods_dir = Path(mods_dir)
@@ -353,8 +358,15 @@ def extract_mods(
         raise PackError(f"Папка с модами не найдена: {mods_dir}")
     if not sources:
         raise PackError("Не указан исходный язык")
+    if target_lang is not None:
+        target_lang = target_lang.strip() or None
+        if target_lang is not None and not LANG_CODE_RE.fullmatch(target_lang):
+            raise PackError(f"Недопустимый код целевого языка: {target_lang!r}")
 
     source_priority = {lang: index for index, lang in enumerate(sources)}
+    # Reading the very same file as source and existing translation would skip
+    # everything; ignore the filter in that degenerate case.
+    skip_translated = bool(skip_translated) and target_lang is not None and target_lang not in source_priority
     jars = sorted(
         path
         for path in mods_dir.rglob("*")
@@ -364,12 +376,15 @@ def extract_mods(
     stats = ExtractStats(jars_total=len(jars))
     merged: dict[str, dict[str, str]] = {}
     origins: dict[tuple[str, str], str] = {}
+    skipped_translated_keys: set[tuple[str, str]] = set()
 
     for jar_path in jars:
         try:
             with zipfile.ZipFile(jar_path) as archive:
-                # For every namespace pick one lang file, respecting --source order.
+                # For every namespace pick one source lang file (respecting
+                # --source order) and one target translation file if present.
                 candidates: dict[str, tuple[int, str]] = {}
+                target_files: dict[str, str] = {}
                 for info in archive.infolist():
                     if info.is_dir():
                         continue
@@ -377,7 +392,11 @@ def extract_mods(
                     if not match:
                         continue
                     namespace, lang = match.groups()
-                    if lang not in source_priority or not NAMESPACE_RE.fullmatch(namespace):
+                    if not NAMESPACE_RE.fullmatch(namespace):
+                        continue
+                    if skip_translated and lang == target_lang:
+                        target_files[namespace] = info.filename
+                    if lang not in source_priority:
                         continue
                     priority = source_priority[lang]
                     previous = candidates.get(namespace)
@@ -408,12 +427,47 @@ def extract_mods(
                         )
                         continue
 
+                    translated_keys: set[str] = set()
+                    target_entry = target_files.get(namespace)
+                    if skip_translated and target_entry:
+                        try:
+                            target_parsed = json.loads(
+                                archive.read(target_entry).decode("utf-8-sig")
+                            )
+                        except (UnicodeDecodeError, json.JSONDecodeError) as exc:
+                            stats.errors += 1
+                            warn_cb(
+                                f"Предупреждение: не удалось прочитать готовый перевод "
+                                f"{jar_path.name}:{target_entry} ({exc}); строки извлечены все"
+                            )
+                            target_parsed = None
+                        if target_parsed is not None:
+                            if isinstance(target_parsed, dict):
+                                translated_keys = {
+                                    key
+                                    for key, value in target_parsed.items()
+                                    if isinstance(key, str)
+                                    and isinstance(value, str)
+                                    and value.strip()
+                                }
+                            else:
+                                stats.errors += 1
+                                warn_cb(
+                                    f"Предупреждение: пропущен готовый перевод "
+                                    f"{jar_path.name}:{target_entry} (ожидался JSON-объект); "
+                                    "строки извлечены все"
+                                )
+
                     stats.files_parsed += 1
                     namespace_map = merged.setdefault(namespace, {})
                     origin = f"{jar_path.name}:{entry_name}"
                     for key, value in parsed.items():
                         if not isinstance(key, str) or not isinstance(value, str):
                             stats.skipped_values += 1
+                            continue
+                        if key in translated_keys:
+                            stats.skipped_translated += 1
+                            skipped_translated_keys.add((namespace, key))
                             continue
                         previous_value = namespace_map.get(key)
                         if previous_value is None:
@@ -465,6 +519,16 @@ def extract_mods(
                     if translation.strip():
                         stats.preserved_translations += 1
                 entries[key] = {"source": new_source, "translation": translation}
+            elif (namespace, key) in skipped_translated_keys:
+                # The mod already ships a non-empty translation for this key.
+                # Drop an untouched old entry; keep the user's own override
+                # unless --prune explicitly asks to clean everything.
+                old_item = old_entries[key]
+                if old_item["translation"].strip() and not prune:
+                    entries[key] = old_item
+                    stats.kept_translated += 1
+                else:
+                    stats.removed_translated += 1
             else:
                 if prune:
                     stats.removed += 1
@@ -791,6 +855,20 @@ def make_parser() -> argparse.ArgumentParser:
         help=f"файл перевода (по умолчанию: {DEFAULT_TRANSLATIONS})",
     )
     extract.add_argument(
+        "--lang",
+        default=DEFAULT_TARGET_LANG,
+        metavar="CODE",
+        help=(
+            "целевой язык перевода: строки, для которых в jar уже есть непустой "
+            f"перевод на этот язык, пропускаются (по умолчанию: {DEFAULT_TARGET_LANG})"
+        ),
+    )
+    extract.add_argument(
+        "--include-translated",
+        action="store_true",
+        help="извлекать все строки, даже если в jar уже есть перевод на целевой язык",
+    )
+    extract.add_argument(
         "--prune",
         action="store_true",
         help="удалять из файла ключи, которых больше нет в модах",
@@ -841,11 +919,27 @@ def print_extract_report(
     out_path: Path,
     changed_sources: list[tuple[str, str, str, str]],
     pruned: bool,
+    target_lang: str = DEFAULT_TARGET_LANG,
 ) -> None:
     print(f"Просмотрено jar-файлов: {stats.jars_total}")
     print(f"Из них с нужными lang-файлами: {stats.jars_with_lang}")
-    print(f"Найдено строк: {stats.total_keys} (новых: {stats.new_keys})")
+    if stats.skipped_translated:
+        print(
+            f"Пропущено строк с готовым переводом в jar ({target_lang}): "
+            f"{stats.skipped_translated}"
+        )
+    print(f"Нужно перевести строк: {stats.total_keys} (новых: {stats.new_keys})")
     print(f"Сохранено существующих переводов: {stats.preserved_translations}")
+    if stats.removed_translated:
+        print(
+            f"Удалено из файла строк с готовым переводом в jar: "
+            f"{stats.removed_translated}"
+        )
+    if stats.kept_translated:
+        print(
+            f"Сохранено твоих переводов для строк с готовым переводом в jar: "
+            f"{stats.kept_translated} (удалить их можно флагом --prune)"
+        )
     if stats.obsolete_kept:
         print(
             f"Ключей, которых больше нет в модах, сохранено: {stats.obsolete_kept} "
@@ -911,10 +1005,23 @@ def cmd_extract(args: argparse.Namespace) -> int:
     mods_dir = Path(args.mods).expanduser() if args.mods else find_mods_dir()
     sources = parse_sources(args.source)
     out_path = Path(args.out).expanduser()
+    skip = not bool(getattr(args, "include_translated", False))
+    target_lang = getattr(args, "lang", DEFAULT_TARGET_LANG)
     stats, changed_sources = extract_mods(
-        mods_dir, out_path, sources, prune=args.prune
+        mods_dir,
+        out_path,
+        sources,
+        prune=args.prune,
+        target_lang=target_lang,
+        skip_translated=skip,
     )
-    print_extract_report(stats, out_path, changed_sources, pruned=args.prune)
+    print_extract_report(
+        stats,
+        out_path,
+        changed_sources,
+        pruned=args.prune,
+        target_lang=target_lang,
+    )
     return 0
 
 

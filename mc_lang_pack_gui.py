@@ -72,6 +72,7 @@ def default_settings() -> dict[str, Any]:
         "translationsPath": str(HERE / mlp.DEFAULT_TRANSLATIONS),
         "sourceLang": mlp.DEFAULT_SOURCE,
         "prune": False,
+        "skipTranslated": True,
         "lang": mlp.DEFAULT_TARGET_LANG,
         "mcVersion": "1.21.1",
         "packFormat": "",
@@ -94,7 +95,7 @@ def _sanitize_settings(raw: dict[str, Any]) -> dict[str, Any]:
         "modsDir", "translationsPath", "sourceLang", "lang", "mcVersion",
         "packFormat", "outZip", "copyTo", "packName", "description", "renderer",
     )
-    bool_keys = ("prune", "strict")
+    bool_keys = ("prune", "skipTranslated", "strict")
     for key in str_keys:
         value = raw.get(key)
         if isinstance(value, str) and len(value) <= 4096:
@@ -807,19 +808,39 @@ class Backend(QObject):
             out_path = Path(_req_str(opts, "translationsPath", "файл перевода")).expanduser()
             sources = mlp.parse_sources(_opt_str(opts, "sourceLang", mlp.DEFAULT_SOURCE) or mlp.DEFAULT_SOURCE)
             prune = _opt_bool(opts, "prune", False)
+            target_lang = _opt_str(opts, "targetLang", mlp.DEFAULT_TARGET_LANG) or mlp.DEFAULT_TARGET_LANG
+            skip_translated = _opt_bool(opts, "skipTranslated", True)
             self._worker_log(f"Извлечение строк: {mods_dir} -> {out_path}")
             stats, changed = mlp.extract_mods(
                 mods_dir, out_path, sources, prune=prune,
                 warn=lambda message: self._worker_log(message, "warn"),
+                target_lang=target_lang,
+                skip_translated=skip_translated,
             )
             self._worker_log(
                 f"Просмотрено jar-файлов: {stats.jars_total}; с нужными lang-файлами: "
                 f"{stats.jars_with_lang}"
             )
+            if stats.skipped_translated:
+                self._worker_log(
+                    f"Пропущено строк с готовым переводом в jar ({target_lang}): "
+                    f"{stats.skipped_translated}"
+                )
             self._worker_log(
-                f"Найдено строк: {stats.total_keys} (новых: {stats.new_keys}); "
+                f"Нужно перевести строк: {stats.total_keys} (новых: {stats.new_keys}); "
                 f"сохранено существующих переводов: {stats.preserved_translations}"
             )
+            if stats.removed_translated:
+                self._worker_log(
+                    f"Удалено из файла строк с готовым переводом в jar: "
+                    f"{stats.removed_translated}"
+                )
+            if stats.kept_translated:
+                self._worker_log(
+                    f"Сохранено твоих переводов для строк с готовым переводом в jar: "
+                    f"{stats.kept_translated} (удалить их можно галочкой "
+                    "«Удалять устаревшие ключи»)."
+                )
             if stats.obsolete_kept:
                 self._worker_log(
                     f"Ключей, которых больше нет в модах, сохранено: {stats.obsolete_kept} "
@@ -851,7 +872,7 @@ class Backend(QObject):
                         "warn",
                     )
             self._worker_log(
-                f"Извлечение завершено: {stats.total_keys} строк, "
+                f"Извлечение завершено: нужно перевести {stats.total_keys} строк, "
                 f"новых {stats.new_keys}.",
                 "success",
             )
@@ -863,6 +884,10 @@ class Backend(QObject):
                     "totalKeys": stats.total_keys,
                     "newKeys": stats.new_keys,
                     "preserved": stats.preserved_translations,
+                    "skippedTranslated": stats.skipped_translated,
+                    "removedTranslated": stats.removed_translated,
+                    "keptTranslated": stats.kept_translated,
+                    "targetLang": target_lang,
                     "obsoleteKept": stats.obsolete_kept,
                     "removed": stats.removed,
                     "errors": stats.errors,
