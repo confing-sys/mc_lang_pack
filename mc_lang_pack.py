@@ -23,7 +23,7 @@ from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any, Callable, Iterable
 
-APP_VERSION = "2.0.2"
+APP_VERSION = "2.1.0"
 
 DEFAULT_SOURCE = "en_us"
 DEFAULT_TARGET_LANG = "ru_ru"
@@ -35,6 +35,8 @@ NAMESPACE_RE = re.compile(r"^[a-z0-9_.-]+$")
 LANG_CODE_RE = re.compile(r"^[a-z0-9_]{2,24}$")
 LANG_PATH_RE = re.compile(r"^assets/([^/]+)/lang/([^/]+)\.json$")
 PACK_FORMAT_RE = re.compile(r"^(\d+)(?:\.(\d+))?$")
+COMPACT_HEADER = "# mc_lang_pack compact v1"
+COMPACT_SAFE_KEY_RE = re.compile(r'^[^\s|"#\[\]]+$')
 
 # Resource pack formats (major, minor) for release versions.
 # Starting with 1.21.9 (format 69.0) pack.mcmeta uses min_format/max_format.
@@ -134,6 +136,16 @@ class BuildStats:
     skipped: int
     warnings: list[str]
     pack_version: PackVersion
+
+
+@dataclass
+class CompactImportStats:
+    total: int = 0
+    namespaces: int = 0
+    added: int = 0
+    updated: int = 0
+    unchanged: int = 0
+    kept: int = 0
 
 
 def _eprint(*args: Any, **kwargs: Any) -> None:
@@ -279,6 +291,254 @@ def dump_translations(data: dict[str, dict[str, dict[str, str]]]) -> str:
         lines.append(f"  }}{ns_comma}")
     lines.append("}")
     return "\n".join(lines) + "\n"
+
+
+# ---------------------------------------------------------------------------
+# Compact format for LLMs / neural networks
+# ---------------------------------------------------------------------------
+
+
+def default_compact_path(translations_path: Path) -> Path:
+    """Default compact text file next to the translations JSON."""
+    translations_path = Path(translations_path)
+    if translations_path.suffix.lower() == ".json":
+        return translations_path.with_suffix(".compact.txt")
+    return Path(str(translations_path) + ".compact.txt")
+
+
+def compact_entry_count(
+    data: dict[str, dict[str, dict[str, str]]], pending_only: bool = False
+) -> int:
+    count = 0
+    for entries in data.values():
+        for item in entries.values():
+            if pending_only and item["translation"].strip():
+                continue
+            count += 1
+    return count
+
+
+def _compact_key(key: str) -> str:
+    if COMPACT_SAFE_KEY_RE.fullmatch(key):
+        return key
+    return json.dumps(key, ensure_ascii=False)
+
+
+def dump_compact(
+    data: dict[str, dict[str, dict[str, str]]], pending_only: bool = False
+) -> str:
+    """Serialize translations into the compact line-based format.
+
+    The format groups keys by namespace and stores one key per line:
+    key | "source" | "translation". Source and translation use JSON string
+    quoting, so quotes, backslashes, tabs and newlines are preserved exactly.
+    """
+    lines = [
+        COMPACT_HEADER,
+        '# Fill the translation field on each line; keep namespace, key and source.',
+        '# Sections: [namespace], lines: key | "source" | "translation"',
+    ]
+    for namespace in sorted(data):
+        entries = data[namespace]
+        keys = [
+            key
+            for key in sorted(entries)
+            if not (pending_only and entries[key]["translation"].strip())
+        ]
+        if not keys:
+            continue
+        lines.append(f"[{namespace}]")
+        for key in keys:
+            item = entries[key]
+            source = json.dumps(item["source"], ensure_ascii=False)
+            translation = json.dumps(item["translation"], ensure_ascii=False)
+            lines.append(f"{_compact_key(key)} | {source} | {translation}")
+    return "\n".join(lines) + "\n"
+
+
+def _split_compact_fields(
+    line: str, path: Path | str, lineno: int
+) -> list[str]:
+    fields: list[str] = []
+    buf: list[str] = []
+    in_string = False
+    escaped = False
+    for char in line:
+        if in_string:
+            buf.append(char)
+            if escaped:
+                escaped = False
+            elif char == "\\":
+                escaped = True
+            elif char == '"':
+                in_string = False
+        else:
+            if char == '"':
+                in_string = True
+                buf.append(char)
+            elif char in "|\t":
+                fields.append("".join(buf))
+                buf = []
+            else:
+                buf.append(char)
+    if in_string:
+        raise PackError(f"{path}:{lineno}: незакрытая строка в кавычках")
+    fields.append("".join(buf))
+    return [field.strip() for field in fields]
+
+
+def _parse_compact_field(
+    field: str, path: Path | str, lineno: int, label: str
+) -> str:
+    if field == "":
+        return ""
+    if field.startswith('"'):
+        try:
+            value = json.loads(field)
+        except json.JSONDecodeError as exc:
+            raise PackError(
+                f"{path}:{lineno}: некорректная JSON-строка в поле {label}: {exc.msg}"
+            ) from None
+        if not isinstance(value, str):
+            raise PackError(f"{path}:{lineno}: поле {label} должно быть строкой")
+        return value
+    # Be forgiving for hand-edited / LLM answers that omit simple quotes.
+    return field
+
+
+def parse_compact(
+    text: str, path: Path | str = "<compact>"
+) -> dict[str, dict[str, dict[str, str]]]:
+    """Parse the compact format back into the translations structure."""
+    result: dict[str, dict[str, dict[str, str]]] = {}
+    current_namespace: str | None = None
+    for lineno, raw_line in enumerate(text.splitlines(), 1):
+        line = raw_line.strip()
+        if not line or line.startswith("#") or line.startswith("```"):
+            continue
+        if line.startswith("["):
+            if not line.endswith("]"):
+                raise PackError(f"{path}:{lineno}: некорректный заголовок namespace")
+            namespace = line[1:-1].strip()
+            if not NAMESPACE_RE.fullmatch(namespace):
+                raise PackError(
+                    f"{path}:{lineno}: недопустимый namespace {namespace!r}"
+                )
+            current_namespace = namespace
+            result.setdefault(namespace, {})
+            continue
+        if current_namespace is None:
+            raise PackError(
+                f"{path}:{lineno}: строка вне раздела [namespace]"
+            )
+        fields = _split_compact_fields(line, path, lineno)
+        if len(fields) == 2:
+            fields.append("")
+        # Be forgiving when a hand-written/LLM translation contains "|"
+        # without quotes: join the extra pieces back into the translation.
+        if len(fields) > 3 and not fields[2].startswith('"'):
+            fields = fields[:2] + [" | ".join(fields[2:])]
+        if len(fields) != 3:
+            raise PackError(
+                f"{path}:{lineno}: ожидалось key | \"source\" | \"translation\", "
+                f"получено полей: {len(fields)}"
+            )
+        raw_key, raw_source, raw_translation = fields
+        if not raw_key:
+            raise PackError(f"{path}:{lineno}: пустой ключ")
+        key = _parse_compact_field(raw_key, path, lineno, "ключа")
+        if not key:
+            raise PackError(f"{path}:{lineno}: пустой ключ")
+        namespace_entries = result[current_namespace]
+        if key in namespace_entries:
+            raise PackError(
+                f"{path}:{lineno}: дублируется ключ {current_namespace}/{key}"
+            )
+        source = _parse_compact_field(raw_source, path, lineno, "source")
+        translation = _parse_compact_field(
+            raw_translation, path, lineno, "translation"
+        )
+        namespace_entries[key] = {
+            "source": source,
+            "translation": translation,
+        }
+    return {namespace: entries for namespace, entries in result.items() if entries}
+
+
+def merge_compact_data(
+    existing: dict[str, dict[str, dict[str, str]]],
+    incoming: dict[str, dict[str, dict[str, str]]],
+) -> tuple[dict[str, dict[str, dict[str, str]]], CompactImportStats]:
+    """Merge compact data into an existing translations mapping.
+
+    Non-empty translations from the compact file replace existing ones. Empty
+    or whitespace-only translations never wipe a previous translation. Keys
+    that are absent from the compact file stay untouched.
+    """
+    result: dict[str, dict[str, dict[str, str]]] = {
+        namespace: {
+            key: {
+                "source": item["source"],
+                "translation": item["translation"],
+            }
+            for key, item in entries.items()
+        }
+        for namespace, entries in existing.items()
+    }
+    stats = CompactImportStats()
+    for namespace, entries in incoming.items():
+        target = result.setdefault(namespace, {})
+        for key, item in entries.items():
+            stats.total += 1
+            old = target.get(key)
+            if old is None:
+                target[key] = {
+                    "source": item["source"],
+                    "translation": item["translation"],
+                }
+                stats.added += 1
+                continue
+            if item["source"]:
+                old["source"] = item["source"]
+            new_translation = item["translation"]
+            if new_translation.strip():
+                if old["translation"] == new_translation:
+                    stats.unchanged += 1
+                else:
+                    old["translation"] = new_translation
+                    stats.updated += 1
+            elif old["translation"].strip():
+                stats.kept += 1
+            else:
+                old["translation"] = new_translation
+                stats.unchanged += 1
+    stats.namespaces = len(result)
+    return result, stats
+
+
+def generate_from_compact(
+    compact_text: str,
+    base_text: str = "",
+    *,
+    replace: bool = False,
+    path: Path | str = "<compact>",
+) -> tuple[str, dict[str, dict[str, dict[str, str]]], CompactImportStats | None]:
+    """Generate translation JSON text from compact text.
+
+    With an existing JSON text as *base_text* (and *replace* false), non-empty
+    translations are merged into it and missing keys are preserved. With
+    *replace* true or an empty base, the JSON is generated from scratch.
+    """
+    incoming = parse_compact(compact_text, path)
+    if not incoming:
+        raise PackError(f"В компактном формате нет ни одной строки: {path}")
+    stats: CompactImportStats | None = None
+    if replace or not str(base_text or "").strip():
+        result = incoming
+    else:
+        existing = parse_translations_text(str(base_text), "<JSON-основа>")
+        result, stats = merge_compact_data(existing, incoming)
+    return dump_translations(result), result, stats
 
 
 # ---------------------------------------------------------------------------
@@ -874,6 +1134,68 @@ def make_parser() -> argparse.ArgumentParser:
         help="удалять из файла ключи, которых больше нет в модах",
     )
 
+    to_compact = subparsers.add_parser(
+        "to-compact",
+        help="преобразовать JSON перевода в компактный формат для нейросетей",
+        description=(
+            "Преобразует файл перевода в компактный построчный формат: "
+            "[namespace], затем key | \"source\" | \"translation\". "
+            "Удобно отправлять нейросети и вставлять ответ обратно через from-compact."
+        ),
+    )
+    to_compact.add_argument(
+        "-t",
+        "--translations",
+        default=DEFAULT_TRANSLATIONS,
+        metavar="FILE",
+        help=f"файл перевода JSON (по умолчанию: {DEFAULT_TRANSLATIONS})",
+    )
+    to_compact.add_argument(
+        "-o",
+        "--out",
+        default=None,
+        metavar="FILE",
+        help="куда записать компактный файл (по умолчанию: <файл перевода>.compact.txt; - для stdout)",
+    )
+    to_compact.add_argument(
+        "--pending-only",
+        action="store_true",
+        help="включить только строки с пустым translation",
+    )
+
+    from_compact = subparsers.add_parser(
+        "from-compact",
+        help="сгенерировать или обновить JSON перевода из компактного формата",
+        description=(
+            "Читает компактный формат и записывает JSON перевода. Если целевой JSON "
+            "уже существует, непустые переводы из компактного файла обновляются, "
+            "остальные ключи сохраняются; с --replace JSON заменяется целиком."
+        ),
+    )
+    from_compact.add_argument(
+        "-i",
+        "--in",
+        dest="input",
+        required=True,
+        metavar="FILE",
+        help="компактный файл (ответ нейросети или результат to-compact)",
+    )
+    from_compact.add_argument(
+        "-t",
+        "--translations",
+        "-o",
+        "--out",
+        dest="translations",
+        default=DEFAULT_TRANSLATIONS,
+        metavar="FILE",
+        help=f"файл перевода JSON (по умолчанию: {DEFAULT_TRANSLATIONS})",
+    )
+    from_compact.add_argument(
+        "--replace",
+        action="store_true",
+        help="заменить JSON целиком данными из компактного файла",
+    )
+
     build = subparsers.add_parser(
         "build",
         help="собрать ресурспак из файла перевода",
@@ -1025,6 +1347,59 @@ def cmd_extract(args: argparse.Namespace) -> int:
     return 0
 
 
+def cmd_to_compact(args: argparse.Namespace) -> int:
+    translations_path = Path(args.translations).expanduser()
+    data = load_translations(translations_path)
+    text = dump_compact(data, pending_only=args.pending_only)
+    if args.out == "-":
+        sys.stdout.write(text)
+        return 0
+    out_path = (
+        Path(args.out).expanduser()
+        if args.out
+        else default_compact_path(translations_path)
+    )
+    atomic_write_text(out_path, text)
+    total = compact_entry_count(data)
+    included = compact_entry_count(data, pending_only=args.pending_only)
+    print(f"Компактный файл для нейросети: {out_path}")
+    print(f"Строк в компактном файле: {included} (всего в переводе: {total})")
+    return 0
+
+
+def cmd_from_compact(args: argparse.Namespace) -> int:
+    input_path = Path(args.input).expanduser()
+    try:
+        text = input_path.read_text(encoding="utf-8-sig")
+    except FileNotFoundError:
+        raise PackError(f"Компактный файл не найден: {input_path}") from None
+    except (OSError, UnicodeDecodeError) as exc:
+        raise PackError(f"Не удалось прочитать {input_path}: {exc}") from None
+    target_path = Path(args.translations).expanduser()
+    base_text = ""
+    if not args.replace and target_path.exists():
+        try:
+            base_text = target_path.read_text(encoding="utf-8-sig")
+            parse_translations_text(base_text, target_path)
+        except (OSError, UnicodeDecodeError) as exc:
+            raise PackError(f"Не удалось прочитать {target_path}: {exc}") from None
+    output_text, result, stats = generate_from_compact(
+        text, base_text, replace=bool(args.replace), path=input_path
+    )
+    atomic_write_text(target_path, output_text)
+    if stats is None:
+        print(f"JSON сгенерирован из компактного формата: {target_path}")
+        print(f"Строк: {compact_entry_count(result)}; namespace: {len(result)}")
+    else:
+        print(f"JSON обновлён из компактного формата: {target_path}")
+        print(
+            f"Строк в компактном файле: {stats.total}; добавлено: {stats.added}; "
+            f"обновлено переводов: {stats.updated}; без изменений: {stats.unchanged}; "
+            f"сохранено прежних переводов: {stats.kept}"
+        )
+    return 0
+
+
 def cmd_build(args: argparse.Namespace) -> int:
     out_path = Path(args.out).expanduser() if args.out else None
     copy_to = Path(args.copy_to).expanduser() if args.copy_to else None
@@ -1150,6 +1525,10 @@ def main(argv: list[str] | None = None) -> int:
     try:
         if args.command == "extract":
             return cmd_extract(args)
+        if args.command == "to-compact":
+            return cmd_to_compact(args)
+        if args.command == "from-compact":
+            return cmd_from_compact(args)
         if args.command == "build":
             return cmd_build(args)
         if args.command == "watch":

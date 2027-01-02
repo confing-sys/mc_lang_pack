@@ -13,10 +13,13 @@
   var bridge = null;
   var pendingDocument = null;
   var savedValue = "";
+  var jsonSavedValue = "";
   var documentPath = "";
+  var currentMode = "json";
   var reportTimer = null;
   var targetDecorationIds = [];
   var errorDecorationIds = [];
+  var contextMenuEl = null;
   var bridgeRetries = 0;
 
   var state = {
@@ -116,12 +119,38 @@
     return result;
   }
 
+  function analyzeCompact(text) {
+    var result = {
+      valid: true,
+      total: 0,
+      translated: 0,
+      pending: 0,
+      namespaces: 0,
+      error: "",
+    };
+    var namespaces = {};
+    var lines = String(text || "").split(/\r?\n/);
+    for (var i = 0; i < lines.length; i++) {
+      var line = lines[i].trim();
+      if (!line || line.charAt(0) === "#" || line.indexOf("```") === 0) {
+        continue;
+      }
+      if (line.charAt(0) === "[" && line.charAt(line.length - 1) === "]") {
+        namespaces[line.slice(1, -1).trim()] = true;
+        continue;
+      }
+      result.total += 1;
+    }
+    result.namespaces = Object.keys(namespaces).length;
+    return result;
+  }
+
   function postStateNow() {
     if (!editor) {
       return;
     }
     var text = editor.getValue();
-    var analyzed = analyze(text);
+    var analyzed = currentMode === "compact" ? analyzeCompact(text) : analyze(text);
     state = {
       valid: analyzed.valid,
       dirty: text !== savedValue,
@@ -175,13 +204,17 @@
     }
   }
 
-  function applyDocument(path, text) {
-    if (!editor) {
+  function setEditorLanguage(language) {
+    if (!editor || !monaco) {
       return;
     }
-    documentPath = String(path || "");
-    savedValue = String(text == null ? "" : text);
-    editor.setValue(savedValue);
+    var model = editor.getModel();
+    if (model) {
+      monaco.editor.setModelLanguage(model, language);
+    }
+  }
+
+  function resetEditorView() {
     editor.setScrollPosition({ scrollTop: 0, scrollLeft: 0 });
     editor.setPosition({ lineNumber: 1, column: 1 });
     editor.revealLine(1);
@@ -191,13 +224,68 @@
       clearTimeout(reportTimer);
       reportTimer = null;
     }
+  }
+
+  function applyJsonDocument(path, text, resetBaseline) {
+    if (!editor) {
+      return;
+    }
+    currentMode = "json";
+    documentPath = String(path || "");
+    var value = String(text == null ? "" : text);
+    if (resetBaseline) {
+      jsonSavedValue = value;
+      savedValue = value;
+    } else {
+      savedValue = jsonSavedValue;
+    }
+    setEditorLanguage("json");
+    editor.setValue(value);
+    resetEditorView();
     postStateNow();
     setTimeout(function () {
-      if (editor) {
+      if (editor && currentMode === "json") {
         editor.layout();
         editor.focus();
       }
     }, 30);
+  }
+
+  function applyCompactDocument(path, text) {
+    if (!editor) {
+      return;
+    }
+    currentMode = "compact";
+    documentPath = String(path || "");
+    var value = String(text == null ? "" : text);
+    savedValue = value;
+    setEditorLanguage("plaintext");
+    editor.setValue(value);
+    resetEditorView();
+    postStateNow();
+    setTimeout(function () {
+      if (editor && currentMode === "compact") {
+        editor.layout();
+        editor.focus();
+        var model = editor.getModel();
+        if (model) {
+          editor.setSelection(model.getFullModelRange());
+        }
+      }
+    }, 30);
+  }
+
+  function applyPendingDocument(pending) {
+    if (!pending) {
+      return;
+    }
+    if (pending.mode === "compact") {
+      applyCompactDocument(pending.path, pending.text);
+    } else if (pending.resetBaseline === false) {
+      applyJsonDocument(pending.path, pending.text, false);
+    } else {
+      applyJsonDocument(pending.path, pending.text, true);
+    }
   }
 
   function clearTargetDecoration() {
@@ -334,7 +422,7 @@
       if (pendingDocument && editor) {
         var pending = pendingDocument;
         pendingDocument = null;
-        applyDocument(pending.path, pending.text);
+        applyPendingDocument(pending);
       } else {
         postStateNow();
       }
@@ -425,6 +513,9 @@
       stickyScroll: { enabled: false },
       overviewRulerLanes: 2,
       hideCursorInOverviewRuler: true,
+      contextmenu: false,
+      selectOnLineNumbers: true,
+      mouseWheelZoom: false,
     });
 
     editor.onDidChangeModelContent(function () {
@@ -442,10 +533,11 @@
     });
 
     hideLoading();
+    setupContextMenu();
     if (pendingDocument) {
       var pending = pendingDocument;
       pendingDocument = null;
-      applyDocument(pending.path, pending.text);
+      applyPendingDocument(pending);
     } else {
       postStateNow();
     }
@@ -456,13 +548,319 @@
     }, 0);
   }
 
+  function selectAllText() {
+    if (!editor) {
+      return;
+    }
+    var model = editor.getModel();
+    if (!model) {
+      return;
+    }
+    editor.setSelection(model.getFullModelRange());
+    editor.focus();
+  }
+
+  function insertTextAtSelection(text) {
+    if (!editor || !text) {
+      return;
+    }
+    var model = editor.getModel();
+    if (!model) {
+      return;
+    }
+    var selection = editor.getSelection();
+    if (!selection) {
+      var position = editor.getPosition() || { lineNumber: 1, column: 1 };
+      selection = new monaco.Range(
+        position.lineNumber,
+        position.column,
+        position.lineNumber,
+        position.column
+      );
+    }
+    var value = String(text);
+    var startOffset = model.getOffsetAt(selection.getStartPosition());
+    editor.pushUndoStop();
+    editor.executeEdits("mc-paste", [
+      { range: selection, text: value, forceMoveMarkers: true },
+    ]);
+    var endPosition = model.getPositionAt(
+      Math.min(model.getValueLength(), startOffset + value.length)
+    );
+    editor.setPosition(endPosition);
+    editor.revealPositionInCenterIfOutsideViewport(endPosition);
+    editor.pushUndoStop();
+    editor.focus();
+  }
+
+  function writeClipboardText(text) {
+    var value = String(text == null ? "" : text);
+    var handled = false;
+    if (bridge && typeof bridge.copyToClipboard === "function") {
+      try {
+        bridge.copyToClipboard(value);
+        handled = true;
+      } catch (err) {
+        // Fall through to the browser clipboard below.
+      }
+    }
+    if (navigator.clipboard && typeof navigator.clipboard.writeText === "function") {
+      try {
+        navigator.clipboard.writeText(value).catch(function () {});
+        handled = true;
+      } catch (err) {
+        // Ignore and use the execCommand fallback if needed.
+      }
+    }
+    if (!handled) {
+      var area = document.createElement("textarea");
+      area.value = value;
+      area.style.position = "fixed";
+      area.style.opacity = "0";
+      document.body.appendChild(area);
+      area.select();
+      try {
+        document.execCommand("copy");
+      } catch (err) {
+        // Ignore.
+      }
+      document.body.removeChild(area);
+      if (editor) {
+        editor.focus();
+      }
+    }
+  }
+
+  function readClipboardText(callback) {
+    var done = false;
+    function finish(text) {
+      if (done) {
+        return;
+      }
+      done = true;
+      callback(typeof text === "string" ? text : "");
+    }
+    if (bridge && typeof bridge.clipboardText === "function") {
+      try {
+        bridge.clipboardText(function (text) {
+          finish(text);
+        });
+        return;
+      } catch (err) {
+        // Fall through to the browser clipboard below.
+      }
+    }
+    if (navigator.clipboard && typeof navigator.clipboard.readText === "function") {
+      try {
+        navigator.clipboard
+          .readText()
+          .then(function (text) {
+            finish(text);
+          })
+          .catch(function () {
+            finish("");
+          });
+        return;
+      } catch (err) {
+        // Ignore.
+      }
+    }
+    finish("");
+  }
+
+  function hideContextMenu() {
+    if (contextMenuEl) {
+      contextMenuEl.classList.remove("open");
+      contextMenuEl.setAttribute("aria-hidden", "true");
+    }
+  }
+
+  function positionInSelection(selection, position) {
+    if (!selection || !position) {
+      return false;
+    }
+    var model = editor.getModel();
+    if (!model) {
+      return false;
+    }
+    var offset = model.getOffsetAt(position);
+    var start = model.getOffsetAt(selection.getStartPosition());
+    var end = model.getOffsetAt(selection.getEndPosition());
+    return offset >= start && offset <= end;
+  }
+
+  function runContextMenuAction(action) {
+    if (!editor) {
+      return;
+    }
+    var model = editor.getModel();
+    if (action === "selectAll") {
+      selectAllText();
+      return;
+    }
+    if (!model) {
+      return;
+    }
+    if (action === "copy") {
+      var selection = editor.getSelection();
+      if (selection && !selection.isEmpty()) {
+        writeClipboardText(model.getValueInRange(selection));
+      }
+      editor.focus();
+      return;
+    }
+    if (action === "cut") {
+      var cutSelection = editor.getSelection();
+      if (cutSelection && !cutSelection.isEmpty()) {
+        writeClipboardText(model.getValueInRange(cutSelection));
+        editor.pushUndoStop();
+        editor.executeEdits("mc-cut", [{ range: cutSelection, text: "" }]);
+        editor.pushUndoStop();
+      }
+      editor.focus();
+      return;
+    }
+    if (action === "paste") {
+      readClipboardText(function (text) {
+        if (text) {
+          insertTextAtSelection(text);
+        } else if (editor) {
+          editor.focus();
+        }
+      });
+    }
+  }
+
+  function setupContextMenu() {
+    if (contextMenuEl) {
+      return;
+    }
+    var menu = document.createElement("div");
+    menu.id = "mc-context-menu";
+    menu.className = "mc-context-menu";
+    menu.setAttribute("role", "menu");
+    menu.setAttribute("aria-hidden", "true");
+    var entries = [
+      { action: "cut", label: "Вырезать", shortcut: "Ctrl+X" },
+      { action: "copy", label: "Копировать", shortcut: "Ctrl+C" },
+      { action: "paste", label: "Вставить", shortcut: "Ctrl+V" },
+      { action: "selectAll", label: "Выделить всё", shortcut: "Ctrl+A" },
+    ];
+    entries.forEach(function (entry, index) {
+      if (index === 3) {
+        var separator = document.createElement("div");
+        separator.className = "mc-context-menu-separator";
+        menu.appendChild(separator);
+      }
+      var button = document.createElement("button");
+      button.type = "button";
+      button.setAttribute("role", "menuitem");
+      button.setAttribute("data-action", entry.action);
+      var label = document.createElement("span");
+      label.textContent = entry.label;
+      var shortcut = document.createElement("span");
+      shortcut.className = "shortcut";
+      shortcut.textContent = entry.shortcut;
+      button.appendChild(label);
+      button.appendChild(shortcut);
+      menu.appendChild(button);
+    });
+    menu.addEventListener("mousedown", function (event) {
+      event.preventDefault();
+      event.stopPropagation();
+    });
+    menu.addEventListener("contextmenu", function (event) {
+      event.preventDefault();
+      event.stopPropagation();
+    });
+    menu.addEventListener("click", function (event) {
+      event.preventDefault();
+      event.stopPropagation();
+      var button = event.target.closest("button[data-action]");
+      if (!button || button.disabled) {
+        return;
+      }
+      hideContextMenu();
+      runContextMenuAction(button.getAttribute("data-action"));
+    });
+    document.body.appendChild(menu);
+    contextMenuEl = menu;
+
+    document.addEventListener(
+      "mousedown",
+      function (event) {
+        if (
+          contextMenuEl &&
+          contextMenuEl.classList.contains("open") &&
+          !contextMenuEl.contains(event.target)
+        ) {
+          hideContextMenu();
+        }
+      },
+      true
+    );
+    window.addEventListener("blur", hideContextMenu);
+    window.addEventListener("resize", hideContextMenu);
+    document.addEventListener("scroll", hideContextMenu, true);
+    document.addEventListener(
+      "keydown",
+      function (event) {
+        if (event.key === "Escape") {
+          hideContextMenu();
+        }
+      },
+      true
+    );
+  }
+
+  function showContextMenu(x, y) {
+    if (!editor) {
+      return;
+    }
+    setupContextMenu();
+    if (!contextMenuEl) {
+      return;
+    }
+    var selection = editor.getSelection();
+    var hasSelection = !!(selection && !selection.isEmpty());
+    var cutButton = contextMenuEl.querySelector('button[data-action="cut"]');
+    var copyButton = contextMenuEl.querySelector('button[data-action="copy"]');
+    if (cutButton) {
+      cutButton.disabled = !hasSelection;
+    }
+    if (copyButton) {
+      copyButton.disabled = !hasSelection;
+    }
+    contextMenuEl.classList.add("open");
+    contextMenuEl.setAttribute("aria-hidden", "false");
+    var rect = contextMenuEl.getBoundingClientRect();
+    var left = Math.max(6, Math.min(x, window.innerWidth - rect.width - 6));
+    var top = Math.max(6, Math.min(y, window.innerHeight - rect.height - 6));
+    contextMenuEl.style.left = left + "px";
+    contextMenuEl.style.top = top + "px";
+  }
+
   window.mcEditor = {
     setDocument: function (path, text) {
       if (!editor) {
-        pendingDocument = { path: path, text: text };
+        pendingDocument = { path: path, text: text, mode: "json", resetBaseline: true };
         return;
       }
-      applyDocument(path, text);
+      applyJsonDocument(path, text, true);
+    },
+    setJsonDocument: function (path, text) {
+      if (!editor) {
+        pendingDocument = { path: path, text: text, mode: "json", resetBaseline: false };
+        return;
+      }
+      applyJsonDocument(path, text, false);
+    },
+    setCompactDocument: function (path, text) {
+      if (!editor) {
+        pendingDocument = { path: path, text: text, mode: "compact", resetBaseline: false };
+        return;
+      }
+      applyCompactDocument(path, text);
     },
     getText: function () {
       return editor ? editor.getValue() : "";
@@ -472,6 +870,9 @@
         return;
       }
       savedValue = editor.getValue();
+      if (currentMode === "json") {
+        jsonSavedValue = savedValue;
+      }
       postStateNow();
     },
     nextUntranslated: function () {
@@ -490,11 +891,32 @@
         editor.layout();
       }
     },
+    selectAll: function () {
+      selectAllText();
+    },
+    pasteText: function (text) {
+      insertTextAtSelection(String(text == null ? "" : text));
+    },
+    copySelection: function () {
+      runContextMenuAction("copy");
+    },
+    cutSelection: function () {
+      runContextMenuAction("cut");
+    },
+    paste: function () {
+      runContextMenuAction("paste");
+    },
+    showContextMenu: function (x, y) {
+      showContextMenu(Number(x) || 0, Number(y) || 0);
+    },
     getState: function () {
       return state;
     },
     getPath: function () {
       return documentPath;
+    },
+    getMode: function () {
+      return currentMode;
     },
   };
 
@@ -517,15 +939,35 @@
     true
   );
 
-  // Right-click inside Monaco: keep the browser's default WebEngine menu out of
-  // the way. Monaco's own context menu is handled by the editor widget.
-  window.addEventListener(
+  // Right-click inside Monaco opens a compact menu that uses Qt's clipboard
+  // through the WebChannel bridge, so copy/paste works under every backend.
+  document.addEventListener(
     "contextmenu",
     function (event) {
-      if (event.target && event.target.closest && event.target.closest(".monaco-editor")) {
+      var target = event.target;
+      if (
+        !editor ||
+        !target ||
+        !target.closest ||
+        !target.closest(".monaco-editor")
+      ) {
+        event.preventDefault();
         return;
       }
       event.preventDefault();
+      event.stopPropagation();
+      try {
+        var info = editor.getTargetAtClientPoint(event.clientX, event.clientY);
+        if (info && info.position) {
+          var selection = editor.getSelection();
+          if (!selection || selection.isEmpty() || !positionInSelection(selection, info.position)) {
+            editor.setPosition(info.position);
+          }
+        }
+      } catch (err) {
+        // Ignore hit-testing errors; the menu still works with the cursor.
+      }
+      showContextMenu(event.clientX, event.clientY);
     },
     true
   );

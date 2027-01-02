@@ -78,6 +78,41 @@ def main() -> int:
         if "item.alpha.ruby" not in data.get("alpha", {}):
             raise SystemExit(f"extract produced unexpected data: {data}")
 
+        # 2b. compact format round-trip (compact text -> JSON translation).
+        compact = tmp / "pending.compact.txt"
+        run_frozen(
+            exe,
+            [
+                "to-compact", "--translations", str(translations),
+                "--pending-only", "--out", str(compact),
+            ],
+        )
+        compact_text = compact.read_text(encoding="utf-8")
+        expected_line = 'item.alpha.ruby | "Ruby" | ""'
+        if expected_line not in compact_text:
+            raise SystemExit(
+                f"to-compact produced unexpected text: {compact_text!r}"
+            )
+        answer = tmp / "answer.compact.txt"
+        answer.write_text(
+            compact_text.replace(
+                expected_line, 'item.alpha.ruby | "Ruby" | "Рубин"'
+            ),
+            encoding="utf-8",
+        )
+        run_frozen(
+            exe,
+            [
+                "from-compact", "--in", str(answer),
+                "--translations", str(translations),
+            ],
+        )
+        data = json.loads(translations.read_text(encoding="utf-8"))
+        if data["alpha"]["item.alpha.ruby"]["translation"] != "Рубин":
+            raise SystemExit(f"from-compact did not update translation: {data}")
+        if data["alpha"]["item.alpha.msg"]["translation"] != "":
+            raise SystemExit(f"from-compact filled an unexpected key: {data}")
+
         # 3. fill in translations and build a resource pack.
         data["alpha"]["item.alpha.ruby"]["translation"] = "Рубин"
         data["alpha"]["item.alpha.msg"]["translation"] = "Привет, %s!"

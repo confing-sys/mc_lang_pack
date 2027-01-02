@@ -63,6 +63,11 @@ ApplicationWindow {
     property int editorColumn: 1
     property bool saveInFlight: false
 
+    // Compact format for neural networks (editor mode)
+    property string editorMode: "json"   // "json" | "compact"
+    property string compactBaseJson: ""
+    property int compactEntries: 0
+
     property var statsData: ({
         exists: false, path: "", total: 0, translated: 0, pending: 0,
         namespaces: 0, progress: 0.0, error: ""
@@ -234,6 +239,9 @@ ApplicationWindow {
     // ------------------------------------------------------------------
     function pushEditorDocument(path, text) {
         if (!root.editorReady) return
+        root.editorMode = "json"
+        root.compactBaseJson = ""
+        root.compactEntries = 0
         var js = "if (window.mcEditor) { window.mcEditor.setDocument(" +
             JSON.stringify(String(path || "")) + ", " +
             JSON.stringify(String(text || "")) + "); }"
@@ -247,6 +255,9 @@ ApplicationWindow {
             return
         }
         var info = backend.readEditorFile(root.translationsPath)
+        root.editorMode = "json"
+        root.compactBaseJson = ""
+        root.compactEntries = 0
         if (!info.ok) {
             root.editorLoadError = info.error || "Не удалось прочитать файл перевода"
             root.editorDirty = false
@@ -263,6 +274,7 @@ ApplicationWindow {
         root.editorLoadError = ""
         root.pushEditorDocument(info.path, info.text)
         root.editorDirty = false
+        Qt.callLater(function() { editorView.forceActiveFocus() })
         if (!quiet) root.showToast("Файл загружен с диска", "info")
     }
 
@@ -288,12 +300,7 @@ ApplicationWindow {
         return true
     }
 
-    function saveEditor(callback) {
-        if (!root.editorReady) {
-            root.showToast("Редактор ещё загружается…", "warn")
-            if (callback) callback(false)
-            return
-        }
+    function saveJsonEditor(callback) {
         if (root.saveInFlight) {
             if (callback) callback(false)
             return
@@ -304,6 +311,156 @@ ApplicationWindow {
             var ok = root.saveEditorText(typeof result === "string" ? result : "")
             if (callback) callback(ok)
         })
+    }
+
+    function saveEditor(callback) {
+        if (!root.editorReady) {
+            root.showToast("Редактор ещё загружается…", "warn")
+            if (callback) callback(false)
+            return
+        }
+        if (root.editorMode === "compact") {
+            if (root.saveInFlight) {
+                if (callback) callback(false)
+                return
+            }
+            root.saveInFlight = true
+            root.applyCompactToJson(function(ok) {
+                root.saveInFlight = false
+                if (!ok) {
+                    if (callback) callback(false)
+                    return
+                }
+                root.saveJsonEditor(callback)
+            })
+            return
+        }
+        root.saveJsonEditor(callback)
+    }
+
+    function compactModeBlocksAction() {
+        if (root.editorMode === "compact") {
+            root.showToast("Сначала заверши компактный формат: на вкладке «Редактор» нажми «В JSON» или «Назад».", "warn")
+            return true
+        }
+        return false
+    }
+
+    function enterCompactMode(pendingOnly) {
+        if (!root.editorReady || root.editorLoadError.length > 0) {
+            root.showToast("Редактор ещё не загрузил файл перевода.", "warn")
+            return
+        }
+        if (!root.editorValid) {
+            root.showToast("Сначала исправь ошибку JSON — компактный формат можно получить только из корректного файла.", "error")
+            root.gotoFirstError()
+            return
+        }
+        editorView.runJavaScript("window.mcEditor ? window.mcEditor.getText() : ''", function(jsonText) {
+            var res = backend.compactFromJson(String(jsonText || ""), !!pendingOnly)
+            if (!res.ok) {
+                root.showToast("Не удалось создать компактный формат: " + (res.error || "неизвестная ошибка"), "error")
+                return
+            }
+            if (res.entries <= 0) {
+                root.showToast(pendingOnly
+                    ? "Нет строк с пустым translation — все строки уже переведены."
+                    : "В файле перевода нет строк для компактного формата.", "warn")
+                return
+            }
+            root.compactBaseJson = String(jsonText || "")
+            root.compactEntries = res.entries
+            root.editorMode = "compact"
+            var js = "if (window.mcEditor) { window.mcEditor.setCompactDocument(" +
+                JSON.stringify(root.translationsPath) + ", " +
+                JSON.stringify(String(res.text || "")) + "); }"
+            editorView.runJavaScript(js)
+            Qt.callLater(function() { editorView.forceActiveFocus() })
+            logModel.append({
+                text: "Компактный формат для нейросети: строк " + res.entries + (pendingOnly ? " (только непереведённые)." : " (все строки)."),
+                level: "info"
+            })
+            Qt.callLater(function() { logList.positionViewAtEnd() })
+            root.showToast(
+                "Компактный формат готов: строк " + res.entries +
+                ". Выдели всё (Ctrl+A) и скопируй (Ctrl+C) или нажми «Копировать всё».",
+                "success"
+            )
+        })
+    }
+
+    function exitCompactMode() {
+        if (root.editorMode !== "compact") return
+        var base = root.compactBaseJson
+        root.editorMode = "json"
+        root.compactBaseJson = ""
+        root.compactEntries = 0
+        var js = "if (window.mcEditor) { window.mcEditor.setJsonDocument(" +
+            JSON.stringify(root.translationsPath) + ", " +
+            JSON.stringify(String(base || "")) + "); }"
+        editorView.runJavaScript(js)
+        Qt.callLater(function() { editorView.forceActiveFocus() })
+        root.showToast("Компактный режим закрыт без изменений — вернулся JSON.", "info")
+    }
+
+    function applyCompactToJson(callback) {
+        if (!root.editorReady) {
+            if (callback) callback(false)
+            return
+        }
+        if (root.editorMode !== "compact") {
+            if (callback) callback(false)
+            return
+        }
+        editorView.runJavaScript("window.mcEditor ? window.mcEditor.getText() : ''", function(compactText) {
+            var res = backend.jsonFromCompact(root.compactBaseJson, String(compactText || ""), false)
+            if (!res.ok) {
+                root.showToast("Ошибка компактного формата: " + (res.error || "неизвестная ошибка"), "error")
+                logModel.append({ text: "Ошибка компактного формата: " + (res.error || "неизвестная ошибка"), level: "error" })
+                Qt.callLater(function() { logList.positionViewAtEnd() })
+                if (callback) callback(false)
+                return
+            }
+            root.editorMode = "json"
+            root.compactBaseJson = ""
+            root.compactEntries = 0
+            var js = "if (window.mcEditor) { window.mcEditor.setJsonDocument(" +
+                JSON.stringify(root.translationsPath) + ", " +
+                JSON.stringify(String(res.text || "")) + "); }"
+            editorView.runJavaScript(js)
+            Qt.callLater(function() { editorView.forceActiveFocus() })
+            var summary = "JSON сгенерирован из компактного формата: строк " + res.total +
+                ", namespace " + res.namespaces +
+                ", добавлено " + res.added +
+                ", обновлено " + res.updated +
+                ", без изменений " + res.unchanged +
+                ", сохранено прежних переводов " + res.kept + "."
+            logModel.append({ text: summary, level: "success" })
+            Qt.callLater(function() { logList.positionViewAtEnd() })
+            root.showToast(summary + " Проверь JSON и нажми «Сохранить» (Ctrl+S).", "success")
+            if (callback) callback(true)
+        })
+    }
+
+    function copyCompactAll() {
+        if (!root.editorReady) return
+        editorView.runJavaScript("window.mcEditor ? window.mcEditor.getText() : ''", function(result) {
+            backend.copyToClipboard(String(result || ""))
+            root.showToast("Компактный текст скопирован в буфер обмена.", "success")
+        })
+    }
+
+    function pasteClipboardIntoEditor() {
+        if (!root.editorReady) return
+        var text = backend.clipboardText()
+        if (!text || text.length === 0) {
+            root.showToast("Буфер обмена пуст — сначала скопируй ответ нейросети.", "warn")
+            return
+        }
+        var js = "if (window.mcEditor) window.mcEditor.pasteText(" + JSON.stringify(text) + ");"
+        editorView.runJavaScript(js)
+        editorView.forceActiveFocus()
+        root.showToast("Вставлено из буфера обмена.", "info")
     }
 
     function nextUntranslated() {
@@ -333,6 +490,7 @@ ApplicationWindow {
     }
 
     function startExtract() {
+        if (root.compactModeBlocksAction()) return
         if (root.editorReady && root.editorDirty) {
             root.saveEditor(function(ok) {
                 if (!ok) {
@@ -349,6 +507,7 @@ ApplicationWindow {
     }
 
     function startBuild() {
+        if (root.compactModeBlocksAction()) return
         root.saveSettingsNow()
         if (root.editorReady && root.editorLoadError.length === 0 && !root.editorValid) {
             root.showToast("Сборка отменена: в JSON есть ошибка — " + root.editorError, "error")
@@ -368,6 +527,11 @@ ApplicationWindow {
     }
 
     function requestWatchToggle(enabled) {
+        if (enabled && root.compactModeBlocksAction()) {
+            watchSwitch.checked = false
+            root.watchEnabled = false
+            return
+        }
         root.saveSettingsNow()
         if (enabled && root.editorReady && root.editorDirty) {
             root.saveEditor(function(ok) {
@@ -444,6 +608,10 @@ ApplicationWindow {
         }
 
         function onSaveRequested(text) {
+            if (root.editorMode === "compact") {
+                root.saveEditor()
+                return
+            }
             if (root.saveInFlight) return
             root.saveInFlight = true
             root.saveEditorText(text)
@@ -948,15 +1116,19 @@ ApplicationWindow {
                                 radius: 14
                                 color: !root.editorReady
                                     ? Theme.panel2
-                                    : (!root.editorValid)
-                                        ? Theme.errorSoft
-                                        : (root.editorDirty ? Theme.warningSoft : Theme.successSoft)
+                                    : root.editorMode === "compact"
+                                        ? (root.editorDirty ? Theme.warningSoft : Theme.infoSoft)
+                                        : (!root.editorValid)
+                                            ? Theme.errorSoft
+                                            : (root.editorDirty ? Theme.warningSoft : Theme.successSoft)
                                 border.width: 1
                                 border.color: !root.editorReady
                                     ? Theme.border
-                                    : (!root.editorValid)
-                                        ? "#5b2b2f"
-                                        : (root.editorDirty ? "#5e4d1f" : "#245b43")
+                                    : root.editorMode === "compact"
+                                        ? (root.editorDirty ? "#5e4d1f" : "#24466e")
+                                        : (!root.editorValid)
+                                            ? "#5b2b2f"
+                                            : (root.editorDirty ? "#5e4d1f" : "#245b43")
                                 Row {
                                     anchors.centerIn: parent
                                     spacing: 6
@@ -964,39 +1136,48 @@ ApplicationWindow {
                                         width: 7; height: 7; radius: 4
                                         color: !root.editorReady
                                             ? Theme.muted
-                                            : (!root.editorValid)
-                                                ? Theme.error
-                                                : (root.editorDirty ? Theme.warning : Theme.success)
+                                            : root.editorMode === "compact"
+                                                ? (root.editorDirty ? Theme.warning : Theme.info)
+                                                : (!root.editorValid)
+                                                    ? Theme.error
+                                                    : (root.editorDirty ? Theme.warning : Theme.success)
                                         anchors.verticalCenter: parent.verticalCenter
                                     }
                                     Text {
                                         id: statusText
                                         text: !root.editorReady
                                             ? "Загрузка Monaco…"
-                                            : root.editorLoadError.length > 0
-                                                ? "Файл не загружен"
-                                                : !root.editorValid
-                                                    ? "Ошибка JSON"
-                                                    : root.editorDirty
-                                                        ? "Есть изменения"
-                                                        : "Сохранено"
+                                            : root.editorMode === "compact"
+                                                ? (root.editorDirty ? "Компакт · есть изменения" : "Компактный формат")
+                                                : root.editorLoadError.length > 0
+                                                    ? "Файл не загружен"
+                                                    : !root.editorValid
+                                                        ? "Ошибка JSON"
+                                                        : root.editorDirty
+                                                            ? "Есть изменения"
+                                                            : "Сохранено"
                                         color: !root.editorReady
                                             ? Theme.muted
-                                            : (!root.editorValid)
-                                                ? "#fca5a5"
-                                                : (root.editorDirty ? Theme.warning : Theme.success)
+                                            : root.editorMode === "compact"
+                                                ? (root.editorDirty ? Theme.warning : Theme.info)
+                                                : (!root.editorValid)
+                                                    ? "#fca5a5"
+                                                    : (root.editorDirty ? Theme.warning : Theme.success)
                                         font.pixelSize: 11
                                         font.bold: true
                                     }
                                 }
                                 MouseArea {
                                     anchors.fill: parent
-                                    cursorShape: root.editorReady && !root.editorValid ? Qt.PointingHandCursor : Qt.ArrowCursor
-                                    onClicked: root.gotoFirstError()
+                                    cursorShape: root.editorReady && root.editorMode === "json" && !root.editorValid ? Qt.PointingHandCursor : Qt.ArrowCursor
+                                    onClicked: {
+                                        if (root.editorMode === "json") root.gotoFirstError()
+                                    }
                                 }
                             }
 
                             ActionButton {
+                                visible: root.editorMode === "json"
                                 text: "След. пустая"
                                 iconText: "↓"
                                 kind: "secondary"
@@ -1006,6 +1187,7 @@ ApplicationWindow {
                                 onClicked: root.nextUntranslated()
                             }
                             ActionButton {
+                                visible: root.editorMode === "json"
                                 text: "С диска"
                                 iconText: "↻"
                                 kind: "ghost"
@@ -1015,6 +1197,7 @@ ApplicationWindow {
                                 onClicked: root.loadEditorFromDisk(true, false)
                             }
                             ActionButton {
+                                visible: root.editorMode === "json"
                                 text: "Сбросить"
                                 kind: "ghost"
                                 compact: true
@@ -1023,6 +1206,7 @@ ApplicationWindow {
                                 onClicked: root.loadEditorFromDisk(true, false)
                             }
                             ActionButton {
+                                visible: root.editorMode === "json"
                                 text: root.saveInFlight ? "Сохраняю…" : "Сохранить"
                                 iconText: "✓"
                                 kind: "primary"
@@ -1034,8 +1218,9 @@ ApplicationWindow {
                         }
                     }
 
-                    // Compact live stats + progress
+                    // JSON live stats + progress
                     Rectangle {
+                        visible: root.editorMode === "json"
                         Layout.fillWidth: true
                         implicitHeight: 42
                         radius: 10
@@ -1105,9 +1290,160 @@ ApplicationWindow {
                         }
                     }
 
+                    // Compact format stats
+                    Rectangle {
+                        visible: root.editorMode === "compact"
+                        Layout.fillWidth: true
+                        implicitHeight: 42
+                        radius: 10
+                        color: Theme.panel
+                        border.width: 1
+                        border.color: Theme.border
+
+                        RowLayout {
+                            anchors.fill: parent
+                            anchors.leftMargin: 14
+                            anchors.rightMargin: 14
+                            spacing: 12
+                            Text {
+                                text: "Компактный формат для нейросети"
+                                color: Theme.info
+                                font.pixelSize: 12
+                                font.bold: true
+                            }
+                            Rectangle { width: 1; height: 16; color: Theme.border }
+                            Text { text: "Строк"; color: Theme.muted; font.pixelSize: 11 }
+                            Text {
+                                text: String(root.editorTotal)
+                                color: Theme.text
+                                font.pixelSize: 12
+                                font.bold: true
+                            }
+                            Rectangle { width: 1; height: 16; color: Theme.border }
+                            Text { text: "Namespace"; color: Theme.muted; font.pixelSize: 11 }
+                            Text {
+                                text: String(root.editorNamespaces)
+                                color: Theme.text
+                                font.pixelSize: 12
+                                font.bold: true
+                            }
+                            Text {
+                                Layout.fillWidth: true
+                                Layout.minimumWidth: 0
+                                text: "Заполни translation и нажми «В JSON»"
+                                color: Theme.dim
+                                font.pixelSize: 11
+                                elide: Text.ElideRight
+                            }
+                            Text {
+                                text: "Стр " + root.editorLine + ", стлб " + root.editorColumn
+                                color: Theme.dim
+                                font.pixelSize: 10
+                                Layout.preferredWidth: 100
+                                horizontalAlignment: Text.AlignRight
+                            }
+                        }
+                    }
+
+                    // Neural-network compact workflow bar
+                    Rectangle {
+                        visible: root.editorReady && root.editorLoadError.length === 0
+                        Layout.fillWidth: true
+                        implicitHeight: 40
+                        radius: 10
+                        color: root.editorMode === "compact" ? Theme.infoSoft : Theme.panel
+                        border.width: 1
+                        border.color: root.editorMode === "compact" ? "#24466e" : Theme.border
+
+                        RowLayout {
+                            anchors.fill: parent
+                            anchors.leftMargin: 12
+                            anchors.rightMargin: 6
+                            spacing: 8
+
+                            Text {
+                                text: "ИИ"
+                                color: root.editorMode === "compact" ? Theme.info : Theme.accent
+                                font.pixelSize: 12
+                                font.bold: true
+                            }
+                            Text {
+                                Layout.fillWidth: true
+                                Layout.minimumWidth: 0
+                                text: root.editorMode === "compact"
+                                    ? "Ctrl+A → Ctrl+C, ответ → Ctrl+V, затем «В JSON»."
+                                    : "Компактный формат для нейросети: отправить в чат и вставить ответ обратно."
+                                color: root.editorMode === "compact" ? Theme.text : Theme.muted
+                                font.pixelSize: 11
+                                elide: Text.ElideRight
+                            }
+                            ActionButton {
+                                objectName: "compactPendingButton"
+                                visible: root.editorMode === "json"
+                                enabled: root.editorReady && root.editorValid && root.editorPending > 0
+                                text: "Только непереведённые"
+                                iconText: "→"
+                                kind: "secondary"
+                                compact: true
+                                implicitWidth: 190
+                                onClicked: root.enterCompactMode(true)
+                            }
+                            ActionButton {
+                                objectName: "compactAllButton"
+                                visible: root.editorMode === "json"
+                                enabled: root.editorReady && root.editorValid
+                                text: "Все строки"
+                                kind: "secondary"
+                                compact: true
+                                implicitWidth: 100
+                                onClicked: root.enterCompactMode(false)
+                            }
+                            ActionButton {
+                                objectName: "compactCopyButton"
+                                visible: root.editorMode === "compact"
+                                text: "Копировать всё"
+                                iconText: "⧉"
+                                kind: "secondary"
+                                compact: true
+                                implicitWidth: 152
+                                onClicked: root.copyCompactAll()
+                            }
+                            ActionButton {
+                                objectName: "compactPasteButton"
+                                visible: root.editorMode === "compact"
+                                text: "Вставить"
+                                iconText: "⇩"
+                                kind: "secondary"
+                                compact: true
+                                implicitWidth: 104
+                                onClicked: root.pasteClipboardIntoEditor()
+                            }
+                            ActionButton {
+                                objectName: "compactCancelButton"
+                                visible: root.editorMode === "compact"
+                                text: "Назад"
+                                kind: "ghost"
+                                compact: true
+                                implicitWidth: 72
+                                onClicked: root.exitCompactMode()
+                            }
+                            ActionButton {
+                                objectName: "compactApplyButton"
+                                visible: root.editorMode === "compact"
+                                text: "В JSON"
+                                iconText: "✓"
+                                kind: "primary"
+                                compact: true
+                                implicitWidth: 96
+                                enabled: !root.saveInFlight
+                                onClicked: root.applyCompactToJson()
+                            }
+                        }
+                    }
+
                     // Error banner for JSON/schema problem
                     Rectangle {
-                        visible: root.editorReady && root.editorLoadError.length === 0 && !root.editorValid
+                        visible: root.editorReady && root.editorMode === "json" && root.editorLoadError.length === 0 && !root.editorValid
                         Layout.fillWidth: true
                         implicitHeight: errorBannerText.implicitHeight + 18
                         radius: 9

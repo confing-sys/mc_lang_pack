@@ -291,6 +291,17 @@ def _friendly_error(exc: BaseException) -> str:
     return f"Внутренняя ошибка: {type(exc).__name__}: {exc}"
 
 
+def _gui_clipboard():
+    """Return the QClipboard only when a real QGuiApplication exists."""
+    app = QGuiApplication.instance()
+    if not isinstance(app, QGuiApplication):
+        return None
+    try:
+        return app.clipboard()
+    except Exception:
+        return None
+
+
 def _opt_str(opts: dict[str, Any], key: str, default: str = "") -> str:
     value = opts.get(key, default)
     if value is None:
@@ -480,6 +491,17 @@ class MonacoBridge(QObject):
     def confirmSaved(self) -> None:
         self.savedConfirmed.emit()
 
+    @Slot(str)
+    def copyToClipboard(self, text: str) -> None:
+        clipboard = _gui_clipboard()
+        if clipboard is not None:
+            clipboard.setText(str(text or ""))
+
+    @Slot(result=str)
+    def clipboardText(self) -> str:
+        clipboard = _gui_clipboard()
+        return clipboard.text() if clipboard is not None else ""
+
 
 class Backend(QObject):
     logLine = Signal(str, str)
@@ -587,6 +609,17 @@ class Backend(QObject):
     @Slot(str)
     def logMessage(self, text: str) -> None:
         self._main_log(text, "info")
+
+    @Slot(str)
+    def copyToClipboard(self, text: str) -> None:
+        clipboard = _gui_clipboard()
+        if clipboard is not None:
+            clipboard.setText(str(text or ""))
+
+    @Slot(result=str)
+    def clipboardText(self) -> str:
+        clipboard = _gui_clipboard()
+        return clipboard.text() if clipboard is not None else ""
 
     # ------------------------------------------------------------------
     # Event pump (worker threads -> main thread)
@@ -781,6 +814,66 @@ class Backend(QObject):
         self._stats_cache = {}
         self._main_log(f"Файл перевода сохранён: {path} ({translated}/{total} переведено)", "success")
         self.statsChanged.emit()
+        return result
+
+    # ------------------------------------------------------------------
+    # Compact format for neural networks (editor helpers)
+    # ------------------------------------------------------------------
+
+    @Slot(str, bool, result="QVariantMap")
+    def compactFromJson(self, json_text: str, pending_only: bool) -> dict[str, Any]:
+        result: dict[str, Any] = {
+            "ok": False, "text": "", "error": "",
+            "entries": 0, "total": 0, "namespaces": 0,
+        }
+        try:
+            data = mlp.parse_translations_text(str(json_text or ""), "<редактор>")
+            text = mlp.dump_compact(data, pending_only=bool(pending_only))
+            result.update(
+                ok=True,
+                text=text,
+                entries=mlp.compact_entry_count(data, pending_only=bool(pending_only)),
+                total=mlp.compact_entry_count(data),
+                namespaces=len(data),
+            )
+        except Exception as exc:
+            result["error"] = _friendly_error(exc)
+        return result
+
+    @Slot(str, str, bool, result="QVariantMap")
+    def jsonFromCompact(
+        self, base_json: str, compact_text: str, replace: bool
+    ) -> dict[str, Any]:
+        result: dict[str, Any] = {
+            "ok": False, "text": "", "error": "",
+            "total": 0, "namespaces": 0, "added": 0, "updated": 0,
+            "unchanged": 0, "kept": 0, "replaced": bool(replace),
+        }
+        try:
+            output_text, data, stats = mlp.generate_from_compact(
+                str(compact_text or ""),
+                str(base_json or ""),
+                replace=bool(replace),
+                path="<редактор>",
+            )
+            if stats is None:
+                total = mlp.compact_entry_count(data)
+                namespaces = len(data)
+                added = total
+                updated = unchanged = kept = 0
+            else:
+                total = stats.total
+                namespaces = stats.namespaces
+                added = stats.added
+                updated = stats.updated
+                unchanged = stats.unchanged
+                kept = stats.kept
+            result.update(
+                ok=True, text=output_text, total=total, namespaces=namespaces,
+                added=added, updated=updated, unchanged=unchanged, kept=kept,
+            )
+        except Exception as exc:
+            result["error"] = _friendly_error(exc)
         return result
 
     def _start_worker(self, kind: str, target, *args) -> bool:

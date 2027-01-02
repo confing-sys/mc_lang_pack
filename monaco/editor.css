@@ -69,3 +69,61 @@ body {
 .monaco-menu .monaco-action-bar.vertical .action-label {
   color: #e9edf6;
 }
+
+/* Custom right-click menu (uses Qt clipboard through the WebChannel bridge). */
+.mc-context-menu {
+  position: fixed;
+  left: 8px;
+  top: 8px;
+  z-index: 9999;
+  display: none;
+  flex-direction: column;
+  min-width: 190px;
+  padding: 4px;
+  background: #171c29;
+  border: 1px solid #2a3247;
+  border-radius: 8px;
+  box-shadow: 0 12px 30px rgba(0, 0, 0, 0.5);
+  font-family: "Segoe UI", "Noto Sans", Roboto, sans-serif;
+  font-size: 12px;
+}
+
+.mc-context-menu.open {
+  display: flex;
+}
+
+.mc-context-menu button {
+  appearance: none;
+  border: 0;
+  background: transparent;
+  color: #e9edf6;
+  font: inherit;
+  text-align: left;
+  padding: 7px 10px;
+  border-radius: 5px;
+  cursor: pointer;
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 18px;
+}
+
+.mc-context-menu button:hover:not(:disabled) {
+  background: #2b334b;
+}
+
+.mc-context-menu button:disabled {
+  color: #66718a;
+  cursor: default;
+}
+
+.mc-context-menu .shortcut {
+  color: #8d99b3;
+  font-size: 11px;
+}
+
+.mc-context-menu-separator {
+  height: 1px;
+  margin: 4px 6px;
+  background: #2a3247;
+}

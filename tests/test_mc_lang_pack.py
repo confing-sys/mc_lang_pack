@@ -641,14 +641,213 @@ class TranslationParsingTests(unittest.TestCase):
         with redirect_stdout(out), self.assertRaises(SystemExit) as ctx:
             mlp.main(["--version"])
         self.assertEqual(ctx.exception.code, 0)
-        self.assertIn("2.0.2", out.getvalue())
+        self.assertIn("2.1.0", out.getvalue())
         with redirect_stdout(help_out), self.assertRaises(SystemExit):
             mlp.main(["--help"])
         text = help_out.getvalue()
-        for command in ("extract", "build", "watch", "gui"):
+        for command in ("extract", "to-compact", "from-compact", "build", "watch", "gui"):
             self.assertIn(command, text)
         self.assertNotIn("translate", text)
         self.assertNotIn("mistral", text.lower())
+
+
+class CompactFormatTests(unittest.TestCase):
+    def sample_data(self) -> dict:
+        return {
+            "alpha": {
+                "item.alpha.ruby": {"source": "Ruby", "translation": "Рубин"},
+                "item.alpha.msg": {"source": "Hello %s", "translation": ""},
+                "key with spaces": {"source": 'Line "one"\nLine | two', "translation": ""},
+            },
+            "beta": {
+                "block.beta.ore": {"source": "Mystic Ore", "translation": "Тайная руда"},
+                "block.beta.empty": {"source": "Empty", "translation": ""},
+            },
+        }
+
+    def test_dump_compact_is_compact_and_parse_roundtrips_special_chars(self) -> None:
+        data = self.sample_data()
+        text = mlp.dump_compact(data)
+        self.assertTrue(text.startswith(mlp.COMPACT_HEADER))
+        self.assertIn("[alpha]", text)
+        self.assertIn('item.alpha.ruby | "Ruby" | "Рубин"', text)
+        self.assertIn('"key with spaces" | "Line \\"one\\"\\nLine | two" | ""', text)
+        parsed = mlp.parse_compact(text)
+        self.assertEqual(parsed, data)
+        # A generated JSON roundtrip preserves the same values.
+        generated = json.loads(mlp.dump_translations(parsed))
+        self.assertEqual(generated["alpha"]["key with spaces"]["source"], 'Line "one"\nLine | two')
+
+    def test_dump_compact_pending_only(self) -> None:
+        text = mlp.dump_compact(self.sample_data(), pending_only=True)
+        self.assertIn("item.alpha.msg", text)
+        self.assertIn("block.beta.empty", text)
+        self.assertNotIn("item.alpha.ruby", text)
+        self.assertNotIn("block.beta.ore", text)
+        parsed = mlp.parse_compact(text)
+        self.assertEqual(
+            parsed["alpha"]["item.alpha.msg"],
+            {"source": "Hello %s", "translation": ""},
+        )
+        self.assertEqual(len(parsed["alpha"]), 2)
+
+    def test_parse_compact_is_forgiving_for_unquoted_and_fences(self) -> None:
+        text = (
+            "```text\n"
+            "# answer\n"
+            "[alpha]\n"
+            "item.alpha.msg | Hello %s | Привет, %s\n"
+            "item.alpha.pipe | Pipe | a | b\n"
+            "item.alpha.no_translation | Only source\n"
+            "```\n"
+        )
+        parsed = mlp.parse_compact(text)
+        self.assertEqual(
+            parsed["alpha"]["item.alpha.msg"]["translation"], "Привет, %s"
+        )
+        self.assertEqual(parsed["alpha"]["item.alpha.pipe"]["translation"], "a | b")
+        self.assertEqual(parsed["alpha"]["item.alpha.no_translation"]["translation"], "")
+
+    def test_merge_compact_data_preserves_existing_and_empty_fields(self) -> None:
+        existing = self.sample_data()
+        incoming = {
+            "alpha": {
+                "item.alpha.ruby": {"source": "Ruby", "translation": "Рубиновый"},
+                "item.alpha.msg": {"source": "Hello %s", "translation": "Привет, %s"},
+                "item.alpha.new": {"source": "New", "translation": "Новый"},
+            },
+            "gamma": {"gamma.k": {"source": "G", "translation": "Г"}},
+        }
+        merged, stats = mlp.merge_compact_data(existing, incoming)
+        self.assertEqual(merged["alpha"]["item.alpha.ruby"]["translation"], "Рубиновый")
+        self.assertEqual(merged["alpha"]["item.alpha.msg"]["translation"], "Привет, %s")
+        self.assertEqual(merged["alpha"]["key with spaces"]["translation"], "")
+        self.assertEqual(merged["beta"]["block.beta.ore"]["translation"], "Тайная руда")
+        self.assertEqual(merged["gamma"]["gamma.k"]["translation"], "Г")
+        self.assertEqual(
+            (stats.total, stats.added, stats.updated, stats.unchanged, stats.kept),
+            (4, 2, 2, 0, 0),
+        )
+
+        # Empty translation from a compact answer must not erase a saved one.
+        incoming_empty = {
+            "alpha": {"item.alpha.ruby": {"source": "Changed source", "translation": ""}}
+        }
+        merged2, stats2 = mlp.merge_compact_data(merged, incoming_empty)
+        self.assertEqual(merged2["alpha"]["item.alpha.ruby"]["translation"], "Рубиновый")
+        self.assertEqual(merged2["alpha"]["item.alpha.ruby"]["source"], "Changed source")
+        self.assertEqual(stats2.kept, 1)
+
+    def test_generate_from_compact_replaces_or_merges(self) -> None:
+        base = mlp.dump_translations(self.sample_data())
+        compact = "[alpha]\nitem.alpha.msg | \"Hello %s\" | \"Привет, %s\"\n"
+        merged_text, merged, stats = mlp.generate_from_compact(compact, base)
+        self.assertIsNotNone(stats)
+        self.assertEqual(stats.updated, 1)
+        self.assertEqual(merged["alpha"]["item.alpha.msg"]["translation"], "Привет, %s")
+        self.assertIn("item.alpha.ruby", merged["alpha"])
+        self.assertEqual(json.loads(merged_text)["beta"]["block.beta.ore"]["translation"], "Тайная руда")
+
+        replaced_text, replaced, stats2 = mlp.generate_from_compact(compact, base, replace=True)
+        self.assertIsNone(stats2)
+        self.assertEqual(set(replaced), {"alpha"})
+        self.assertNotIn("item.alpha.ruby", replaced["alpha"])
+        self.assertEqual(json.loads(replaced_text)["alpha"]["item.alpha.msg"]["translation"], "Привет, %s")
+
+        created_text, created, stats3 = mlp.generate_from_compact(compact)
+        self.assertIsNone(stats3)
+        self.assertEqual(json.loads(created_text), created)
+
+    def test_parse_compact_errors_have_line_info(self) -> None:
+        cases = [
+            ("item.x | \"A\" | \"\"", "вне раздела"),
+            ("[Bad]\n", "недопустимый namespace"),
+            ("[alpha]\nkey | \"unterminated\n", "незакрытая строка"),
+            ("[alpha]\nkey only\n", "получено полей"),
+            ("[alpha]\nk | \"A\" | \"B\"\nk | \"A\" | \"C\"\n", "дублируется ключ"),
+            ("[alpha]\n | \"A\" | \"B\"\n", "пустой ключ"),
+            ("[alpha]\nk | \"A\" | \"B\" | \"C\"\n", "получено полей"),
+            ("[alpha]\n\"k\" | \"A\" | \"bad\n", "незакрытая строка"),
+            ("[alpha]\nk | \"A\" | \"bad\"trailing\n", "некорректная JSON-строка"),
+        ]
+        for text, fragment in cases:
+            with self.subTest(text=text):
+                with self.assertRaises(mlp.PackError) as ctx:
+                    mlp.parse_compact(text, "answer.txt")
+                self.assertIn("answer.txt:", str(ctx.exception))
+                self.assertIn(fragment, str(ctx.exception))
+
+    def test_cli_to_compact_and_from_compact_roundtrip(self) -> None:
+        with TemporaryDirectory() as tmp:
+            tmp_path = Path(tmp)
+            json_path = tmp_path / "translations.json"
+            data = self.sample_data()
+            json_path.write_text(mlp.dump_translations(data), encoding="utf-8")
+
+            out, err = io.StringIO(), io.StringIO()
+            with redirect_stdout(out), redirect_stderr(err):
+                rc = mlp.main(
+                    ["to-compact", "-t", str(json_path), "--pending-only"]
+                )
+            self.assertEqual(rc, 0)
+            compact_path = tmp_path / "translations.compact.txt"
+            self.assertTrue(compact_path.is_file())
+            compact_text = compact_path.read_text(encoding="utf-8")
+            self.assertIn("item.alpha.msg", compact_text)
+            self.assertNotIn("item.alpha.ruby", compact_text)
+
+            # stdout mode returns only the compact text.
+            out = io.StringIO()
+            with redirect_stdout(out), redirect_stderr(io.StringIO()):
+                rc = mlp.main(["to-compact", "-t", str(json_path), "-o", "-"])
+            self.assertEqual(rc, 0)
+            self.assertTrue(out.getvalue().startswith(mlp.COMPACT_HEADER))
+
+            # Fill in the pending translation as an LLM answer would.
+            answer_path = tmp_path / "answer.txt"
+            answer_path.write_text(
+                compact_text.replace(
+                    'item.alpha.msg | "Hello %s" | ""',
+                    'item.alpha.msg | "Hello %s" | "Привет, %s"',
+                ).replace(
+                    '"key with spaces" | "Line \\"one\\"\\nLine | two" | ""',
+                    '"key with spaces" | "Line \\"one\\"\\nLine | two" | "Текст"',
+                ),
+                encoding="utf-8",
+            )
+            out = io.StringIO()
+            with redirect_stdout(out), redirect_stderr(io.StringIO()):
+                rc = mlp.main(
+                    ["from-compact", "-i", str(answer_path), "-t", str(json_path)]
+                )
+            self.assertEqual(rc, 0)
+            self.assertIn("обновлено", out.getvalue())
+            updated = json.loads(json_path.read_text(encoding="utf-8"))
+            self.assertEqual(updated["alpha"]["item.alpha.msg"]["translation"], "Привет, %s")
+            self.assertEqual(updated["alpha"]["key with spaces"]["translation"], "Текст")
+            self.assertEqual(updated["alpha"]["item.alpha.ruby"]["translation"], "Рубин")
+
+            # --replace regenerates the target JSON from the compact file only.
+            replace_target = tmp_path / "replaced.json"
+            with redirect_stdout(io.StringIO()), redirect_stderr(io.StringIO()):
+                rc = mlp.main(
+                    [
+                        "from-compact", "-i", str(answer_path),
+                        "-t", str(replace_target), "--replace",
+                    ]
+                )
+            self.assertEqual(rc, 0)
+            replaced = json.loads(replace_target.read_text(encoding="utf-8"))
+            self.assertNotIn("item.alpha.ruby", replaced["alpha"])
+
+            # Errors return non-zero with a readable message.
+            bad_path = tmp_path / "bad.txt"
+            bad_path.write_text("[alpha]\nbroken\n", encoding="utf-8")
+            err = io.StringIO()
+            with redirect_stdout(io.StringIO()), redirect_stderr(err):
+                rc = mlp.main(["from-compact", "-i", str(bad_path), "-t", str(json_path)])
+            self.assertEqual(rc, 2)
+            self.assertIn("bad.txt:2", err.getvalue())
 
 
 @unittest.skipUnless(gui is not None, "PySide6 не установлен")
@@ -863,6 +1062,59 @@ class GuiBackendTests(unittest.TestCase):
         empty = backend.saveEditorFile("", "")
         self.assertFalse(empty["ok"])
         self.assertIn("не указан", empty["error"])
+
+    def test_compact_conversion_via_gui_backend(self) -> None:
+        backend = self.make_backend()
+        base_text = self.translations.read_text(encoding="utf-8")
+
+        all_res = backend.compactFromJson(base_text, False)
+        self.assertTrue(all_res["ok"])
+        self.assertEqual(all_res["entries"], 3)
+        self.assertEqual(all_res["total"], 3)
+        self.assertIn('msg | "Hello %s" | ""', all_res["text"])
+        self.assertIn('shield | "Shield" | "Щит"', all_res["text"])
+
+        pending = backend.compactFromJson(base_text, True)
+        self.assertTrue(pending["ok"])
+        self.assertEqual(pending["entries"], 2)
+        self.assertNotIn("shield |", pending["text"])
+
+        bad_json = backend.compactFromJson("{broken", False)
+        self.assertFalse(bad_json["ok"])
+        self.assertIn("JSON", bad_json["error"])
+
+        answer = pending["text"].replace(
+            'msg | "Hello %s" | ""', 'msg | "Hello %s" | "Привет, %s"'
+        ).replace(
+            'sword | "Sword" | ""', 'sword | "Sword" | "Меч"'
+        )
+        converted = backend.jsonFromCompact(base_text, answer, False)
+        self.assertTrue(converted["ok"], converted["error"])
+        self.assertEqual(converted["total"], 2)
+        self.assertEqual(converted["updated"], 2)
+        self.assertEqual(converted["added"], 0)
+        self.assertEqual(converted["namespaces"], 1)
+        result = json.loads(converted["text"])
+        self.assertEqual(result["alpha"]["msg"]["translation"], "Привет, %s")
+        self.assertEqual(result["alpha"]["sword"]["translation"], "Меч")
+        # Existing keys not present in the pending compact answer stay intact.
+        self.assertEqual(result["alpha"]["shield"]["translation"], "Щит")
+        # Conversion is a preview: the JSON file on disk is untouched.
+        self.assertEqual(
+            self.translations.read_text(encoding="utf-8"), base_text
+        )
+
+        replaced = backend.jsonFromCompact(base_text, answer, True)
+        self.assertTrue(replaced["ok"])
+        self.assertTrue(replaced["replaced"])
+        replaced_data = json.loads(replaced["text"])
+        self.assertNotIn("shield", replaced_data["alpha"])
+
+        bad_compact = backend.jsonFromCompact(base_text, "[alpha]\nbroken\n", False)
+        self.assertFalse(bad_compact["ok"])
+        self.assertIn("<редактор>:2", bad_compact["error"])
+        self.assertTrue(backend.clipboardText() == "")
+        backend.copyToClipboard("ignored-without-gui-app")
 
     def test_extract_skips_translated_via_gui_backend(self) -> None:
         self.translations.unlink()
